@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v40-1119">
+<meta name="sk-build" content="v41-1124">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -4907,9 +4907,58 @@ function _fitSlotMeta_(){ try { fitMetaRows_(document.querySelectorAll('.slot-me
 (function(){ let _t=null; const refit=()=>{ clearTimeout(_t); _t=setTimeout(_fitSlotMeta_, 120); }; window.addEventListener('resize', refit); try{ if(document.fonts && document.fonts.ready) document.fonts.ready.then(refit); }catch(e){}
   // 숨겨진 탭에서 그려졌다가 탭을 열 때(폭 0 → 실제 폭)도 다시 맞춤
   try { if(typeof ResizeObserver === 'function'){ const ro = new ResizeObserver(refit); const go = () => ['slotsLarge','slotsSmall','slotsManual'].forEach(id => { const el = document.getElementById(id); if(el) ro.observe(el); }); if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go); else go(); } } catch(e){} })();
-async function parsePDFViaServer(file, kind){
+/* ★ 2026-11-24 v41 — 큰 PDF 나눠 보내기(근본 해결).
+ *   사고(11-24): 63쪽 총량 리스트(CG00000137)가 "Failed to fetch"/500 으로 업로드 불가.
+ *   원인: PDF 읽는 서버(Render 무료: 메모리 512MB·느린 CPU)가 큰 PDF 한 번에 감당 못 함
+ *         (메모리: 서버 app.py 11-24 수정으로 해결, 시간: 63쪽은 무료 CPU로 수 분 → 연결 끊김).
+ *   해결: 큰 PDF는 브라우저에서 10쪽씩 나눠 차례로 보내고 결과를 합침(조각당 몇 초 → 서버 제한에 안 걸림).
+ *         서버는 페이지마다 따로 읽으므로 나눠 읽은 결과 = 통째로 읽은 결과(실제 PDF 843줄로 확인).
+ *         정보(인보이스·고객명·출고일·배송방법)는 첫 조각 기준, 비어 있는 칸만 뒤 조각에서 채움(통째로 읽을 때와 같은 규칙).
+ *   안전장치: 작은 PDF(150KB 이하 또는 12쪽 이하)·나누는 도구(pdf-lib) 못 불러옴·나누기 실패 → 예전처럼 통째로 보냄.
+ *             조각 실패 시 그 조각만 1번 더 시도, 그래도 실패하면 몇 번째 조각인지 알려주고 전체 실패(일부만 올라가는 일 없음). */
+const PDF_CHUNK_PAGES = 10;      // 조각 크기(쪽)
+const PDF_CHUNK_MIN_PAGES = 13;  // 이 쪽수 이상일 때만 나눔
+const PDF_CHUNK_MIN_BYTES = 150 * 1024; // 이보다 작은 파일은 쪽수 확인 없이 통째로(고객사별 리스트 등 — 도구를 불러올 필요 없음)
+let __pdfLibP = null;
+function loadPdfLib_(){
+  if(window.PDFLib && window.PDFLib.PDFDocument) return Promise.resolve(window.PDFLib);
+  if(__pdfLibP) return __pdfLibP;
+  __pdfLibP = new Promise((resolve, reject) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js';
+    sc.async = true;
+    const to = setTimeout(() => { __pdfLibP = null; reject(new Error('pdf-lib 로드 시간 초과')); }, 15000);
+    sc.onload = () => { clearTimeout(to); if(window.PDFLib && window.PDFLib.PDFDocument) resolve(window.PDFLib); else { __pdfLibP = null; reject(new Error('pdf-lib 없음')); } };
+    sc.onerror = () => { clearTimeout(to); __pdfLibP = null; reject(new Error('pdf-lib 로드 실패')); };
+    document.head.appendChild(sc);
+  });
+  return __pdfLibP;
+}
+// 큰 PDF → 10쪽씩 나눈 PDF 조각 목록. 나눌 필요 없거나 실패하면 null(= 통째로 보냄)
+async function splitPdfForParse_(file){
+  if(!file || !(file.size > PDF_CHUNK_MIN_BYTES)) return null;
+  try{
+    const lib = await loadPdfLib_();
+    const src = await lib.PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: true });
+    const n = src.getPageCount();
+    if(n < PDF_CHUNK_MIN_PAGES) return null;
+    const chunks = [];
+    for(let s0 = 0; s0 < n; s0 += PDF_CHUNK_PAGES){
+      const d = await lib.PDFDocument.create();
+      const idx = []; for(let k = s0; k < Math.min(n, s0 + PDF_CHUNK_PAGES); k++) idx.push(k);
+      const pages = await d.copyPages(src, idx);
+      pages.forEach(pg => d.addPage(pg));
+      chunks.push(new Blob([await d.save()], { type: 'application/pdf' }));
+    }
+    return chunks;
+  }catch(e){
+    console.warn('[pdfSplit] 나누기 실패 → 통째로 보냄:', e && e.message || e);
+    return null;
+  }
+}
+async function parsePDFOnce_(blob, filename, kind){
   const formData = new FormData();
-  formData.append('pdf', file);
+  formData.append('pdf', blob, filename);
   formData.append('kind', kind); // 'sum' or 'customer'
   const resp = await fetch(CONFIG.API_BASE + '/api/parse', { method:'POST', body: formData });
   if(!resp.ok){
@@ -4918,6 +4967,32 @@ async function parsePDFViaServer(file, kind){
   }
   const data = await resp.json();
   if(data.error) throw new Error(data.error);
+  return data;
+}
+async function parsePDFViaServer(file, kind, onProgress){
+  const chunks = await splitPdfForParse_(file);
+  let data;
+  if(!chunks){
+    data = await parsePDFOnce_(file, file.name, kind); // 예전과 같음
+  } else {
+    const items = [];
+    const meta = {};
+    for(let i = 0; i < chunks.length; i++){
+      if(typeof onProgress === 'function') { try{ onProgress(i + 1, chunks.length); }catch(e){} }
+      const nm = file.name.replace(/\.pdf$/i, '') + '_part' + (i + 1) + '.pdf';
+      let r;
+      try { r = await parsePDFOnce_(chunks[i], nm, kind); }
+      catch(e1){
+        await new Promise(res => setTimeout(res, 2000));
+        try { r = await parsePDFOnce_(chunks[i], nm, kind); }
+        catch(e2){ throw new Error((i + 1) + '/' + chunks.length + '번째 묶음(' + (i * PDF_CHUNK_PAGES + 1) + '쪽~) 실패: ' + (e2 && e2.message || e2)); }
+      }
+      (r.items || []).forEach(x => items.push(x));
+      const m = r.meta || {};
+      Object.keys(m).forEach(k => { if((meta[k] == null || meta[k] === '') && m[k] != null && m[k] !== '') meta[k] = m[k]; else if(!(k in meta)) meta[k] = m[k]; });
+    }
+    data = { items: items, meta: meta, filename: file.name };
+  }
   if(data && data.meta && data.meta.customer) data.meta.customer = cleanCust_(data.meta.customer); // ★ 2026-11-10 — 새로 올리는 배치는 고객명 자체를 깨끗하게 저장
   return data; // {items:[...], meta:{...}}
 }
@@ -4974,7 +5049,7 @@ setupDropZone('dropSum', 'sumFile', true, async files => {
   for(let i = 0; i < files.length; i++){
     hintEl.textContent = `${i+1}/${files.length} · ${files[i].name}`;
     try{
-      const {items, meta} = await parsePDFViaServer(files[i], 'sum');
+      const {items, meta} = await parsePDFViaServer(files[i], 'sum', (k, m) => { hintEl.textContent = `${i+1}/${files.length} · ${files[i].name} · ${k}/${m} 묶음`; }); // ★ v41 — 큰 PDF는 10쪽씩 나눠 보냄(진행 표시)
       if(items.length === 0) throw new Error('상품 라인을 찾지 못했습니다');
       mergedItems.push(...items);
       if(i === 0) mergedMeta = meta; // 대표 메타(ship date 등)는 1차 기준
@@ -5036,7 +5111,7 @@ setupDropZone('dropCust', 'custFile', true, async files => {
     titleEl.textContent = '서버 파싱 중... (' + (i+1) + '/' + files.length + ')';
     hintEl.textContent = files[i].name;
     try{
-      const {items, meta} = await parsePDFViaServer(files[i], 'customer');
+      const {items, meta} = await parsePDFViaServer(files[i], 'customer', (k, m) => { hintEl.textContent = files[i].name + ' · ' + k + '/' + m + ' 묶음'; }); // ★ v41
       if(items.length === 0){ failures.push(files[i].name); continue; }
       const totalQty = items.reduce((a,it) => a + it.req_qty, 0);
       const totalSkus = items.length;
@@ -8894,7 +8969,7 @@ setupDropZone('dropStandalone', 'standaloneFile', true, async files => {
     titleEl.textContent = '서버 파싱 중... (' + (i+1) + '/' + files.length + ')';
     hintEl.textContent = files[i].name;
     try{
-      const {items, meta} = await parsePDFViaServer(files[i], 'customer');
+      const {items, meta} = await parsePDFViaServer(files[i], 'customer', (k, m) => { hintEl.textContent = files[i].name + ' · ' + k + '/' + m + ' 묶음'; }); // ★ v41
       if(items.length === 0 || !meta.invoice_no){ failures.push(files[i].name + ' (인식 실패)'); continue; }
       const res = await gasCallWithRetry('addStandaloneOrder', {
         invoice: meta.invoice_no, customer: meta.customer||'', shipDate: meta.ship_date||'', shipVia: meta.ship_via||'',
