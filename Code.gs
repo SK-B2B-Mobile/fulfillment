@@ -5,6 +5,18 @@
  * - 헤더 이름 가변(대소문자/공백/특수문자)에도 안전
  * - Amount 저장 수정 (2026-02-19)
  * - 출고 예정 대시보드 (getShipSchedule) 추가 (2026-05-28)
+ * - ★ 2026-12-01 v57(기준 v56): 검수 결과 쓰기(saveInspection) 시트 호출 줄이기 — 결과·순서는 같음.
+ *     ① Jobs 머리글 3칸(Inspection·Inspector·Insp. End) 확인은 6시간에 한 번(예전: 저장마다 3번 읽기)
+ *     ② 검수자 이름이 있으면 Inspector·Insp. End 두 칸을 한 번에 씀(예전 2번). 12-01 03 완료 순간 검수결과쓰기 9~11.6초 대응.
+ * - ★ 2026-11-25 v56(기준 v55): 작업자 목록(listJobs_textSafe_) 속도 — 필요한 칸(21칸)만 읽기, 읽는 사이 줄이 바뀌면 똑똑한 읽기 한 번 더(곧장 전체 X),
+ *     단계별 시간 기록([listJobsTiming], 10초↑). upsertJob 새 줄의 버전 표시를 removeAll 한 번으로(_bumpVersionFast_). 결과는 v55 와 같음.
+ * - ★ 2026-11-24 v55(기준 v54): 새 인보이스 저장 속도 — '줄 구조 번호'(jobsRowVer)로 인보이스→줄 목록이 확실히 최신이면
+ *     인보이스 열 전체 읽기 생략(저장 시간 기록의 줄:new+). 조금이라도 다르면 예전 방식. 기존 인보이스 저장은 그대로.
+ * - ★ 2026-11-24 v54(기준 v53): sales 사본 가볍게 + 반영 빠르게 — ① 오늘 목록 저장본에 날짜 태그(저장본 유지 60초는 그대로)
+ *     ② sales 사본 계산은 저장본을 읽지 않고 항상 새로 계산 ③ 요약 목록은 최근 500건만 화면용으로 만듦(결과 동일)
+ *     ④ 영업 담당자 표 읽기를 _salesRepRead_ 로 분리 + 바뀜 확인(_salesRepRefresh_) ⑤ 시트 손수정 → salesOnHumanEdit_(FirestoreSync v8w)
+ *     ⑥ 구간 측정 추가(ov_rep·ov_put·td_start) ⑦ onEdit 시간→ISO 자동 변환을 Jobs 시트에만(다른 시트 손수정 사고 방지)
+ *     되돌리기: 스크립트 속성 salesMirrorClassic=on
  * - ★ 2026-11-18 v51: batch.html Step 04 '전체 일괄 처리(관리자)' 요청 연결(op=bulkFillStandaloneRound1)
  * - ★ 2026-11-18 v50: batch.html Step 04 '처음부터 다시(관리자)' 요청 연결(op=resetStandaloneRound1)
  * - ★ 2026-11-18 v49: 작업자 저장(upsertJob)이 문서 잠금을 잡는 동안의 시트 읽기 7번 → 3번(기존 줄), 줄 위치 캐시 유지
@@ -143,6 +155,12 @@ function getVersion_() {
   return v;
 }
 
+/* ★ 2026-11-24 v55 — '줄 구조 번호'(jobsRowVer): Jobs 에 앱이 줄을 추가·삭제하거나(upsertJob — Jobs 에 줄을 추가하는 유일한 앱 경로)
+ *   사람이 Jobs 를 손으로 고치거나 줄을 넣고 지우면 바뀜. (bumpVersion_ 본문은 BatchPicking bumpVersionScan_ 빠른 경로가 읽으므로 건드리지 않음)
+ *   인보이스→줄 번호 목록(getJobsInvoiceRowIndex_)에 '만들기 시작할 때의 번호'를 적어두고, 새 인보이스 저장 때 번호가 같으면
+ *   그 목록을 믿고 인보이스 열 전체 읽기를 생략(upsertJob). 값이 바뀐 것만 같은 저장(_bumpVersionRowsSame_·Lite)은 안 바꿈. */
+function _jobsRowVer_() { try { return String(PROP.getProperty('jobsRowVer') || ''); } catch (e) { return ''; } }
+function _jobsRowVerBump_() { try { const v = _nowVer_() + '.' + Math.floor(Math.random() * 1e6); PROP.setProperty('jobsRowVer', v); return v; } catch (e) { return ''; } }
 function bumpVersion_() {
   PROP.setProperty('jobsVersion', _nowVer_());
   __JOBS_BLOCK = null; __HDR_ROW = null; // ★ 저장 후에는 메모해 둔 Jobs 블록을 버림
@@ -479,7 +497,24 @@ function showReqSlowLog() {
  *     lock=문서 잠금을 얻은 시점(이 값이 크면 = 다른 저장·스캔이 잠금을 쥐고 있어 기다린 시간)
  *     hdr=헤더 지도 · find=그 인보이스 줄 찾기(idx=인덱스로 바로 / scan=인보이스 열 전체 훑기 / new=새 줄)
  *     write=시트에 쓰기 · bump=캐시 비우기 · unlock=잠금 풀린 시점(= 잠금 안에 있던 시간 = unlock-lock)
- *     mirror=작업자 화면 사본(workerJobs) 다시 만들기 끝(목록 전체 다시 읽기 + Firestore 쓰기 — 응답 전에 함) · end=응답 직전 */
+ *     mirror=작업자 화면 사본 처리 끝(v53부터 '바뀜' 표시만 — 사본:표시 / 되돌리면 사본:즉시) · end=응답 직전 */
+/* ★ 2026-11-19 v53 — 작업자 저장 직후 '작업자 목록 사본(workerJobs)' 다시 만들기를 응답 전에 하지 않음.
+ *   측정: 저장 12.0초 중 8.0초가 사본 다시 만들기(Jobs 전체 읽기 + Firestore 쓰기). 이제 '바뀜' 표시만 남기고(속성 1번 쓰기)
+ *   1분 전용 트리거(syncWorkerJobsMirrorTick, FirestoreSync v8v)가 다음 회차에 바로 다시 만듦 → 다른 기기 반영 보통 15~75초, 최대 약 2분.
+ *   저장한 작업자 화면은 그대로(작업자 앱이 자기 화면을 즉시 바꾸고 9초 뒤·15~20초마다 직접 조회).
+ *   되돌리기(재배포 없이): 스크립트 속성 wjWriteThrough = on → 예전처럼 저장 직후 바로 다시 만듦.
+ *   FirestoreSync 가 옛 버전(표시 함수 없음)이면 자동으로 예전 방식. */
+function _wjAfterSave_() {
+  let wt = '';
+  try { wt = String(PROP.getProperty('wjWriteThrough') || '').trim().toLowerCase(); } catch (e) { wt = ''; }
+  if (wt === 'on' || typeof markWorkerJobsMirrorStale_ !== 'function') {
+    try { syncWorkerJobsMirror_(); } catch (eMir) { /* best-effort, 무시 */ }
+    _ujtNote_('사본', '즉시');
+    return;
+  }
+  markWorkerJobsMirrorStale_();
+  _ujtNote_('사본', '표시');
+}
 var __UJT__ = null;
 function _ujtStart_(via) { __UJT__ = { t0: Date.now(), via: via, m: [] }; }
 function _ujtMark_(k) { try { if (__UJT__) __UJT__.m.push(k + '=' + ((Date.now() - __UJT__.t0) / 1000).toFixed(1)); } catch (e) { /* 무시 */ } }
@@ -634,7 +669,7 @@ function doGet_core_(e) {
     try { upsertJob_(data); }
     catch (eUj) { _ujtMark_('throw'); _ujtNote_('결과', /lock|timeout|timed out/i.test(String(eUj && eUj.message || eUj)) ? '잠금대기실패' : '오류'); _ujtEnd_(data && data.invoice, true); throw eUj; }
     _ujtMark_('merge');
-    try { syncWorkerJobsMirror_(); } catch (eMir) { /* best-effort, 무시 */ } // ★ 2026-09-25 신규
+    _wjAfterSave_(); // ★ v53 — 사본은 1분 트리거가(표시만 남김). 되돌리기: 스크립트 속성 wjWriteThrough=on
     _ujtMark_('mirror');
     _ujtEnd_(data && data.invoice);
     return json_({ ok: true });
@@ -941,7 +976,7 @@ function doPost_core_(e) {
     try { result = upsertJob_mergeText_(payload); }
     catch (eUj) { _ujtMark_('throw'); _ujtNote_('결과', /lock|timeout|timed out/i.test(String(eUj && eUj.message || eUj)) ? '잠금대기실패' : '오류'); _ujtEnd_(payload && payload.invoice, true); throw eUj; } // ★ v52 — 잠금 대기 초과(15초)도 기록 후 예전과 똑같이 던짐
     _ujtMark_('merge');
-    try { syncWorkerJobsMirror_(); } catch (eMir) { /* best-effort, 무시 */ } // ★ 2026-09-25 신규
+    _wjAfterSave_(); // ★ v53 — 사본은 1분 트리거가(표시만 남김). 되돌리기: 스크립트 속성 wjWriteThrough=on
     _ujtMark_('mirror');
     const _ujVer = getVersion_();
     _ujtMark_('end');
@@ -1787,12 +1822,14 @@ function getJobsInvoiceRowIndex_() {
   if (cached) {
     try { return JSON.parse(cached); } catch (e) { /* 캐시 손상 시 새로 만듦 */ }
   }
+  const rowVerAtStart = _jobsRowVer_(); // ★ v55 — 열을 읽기 '전에' 번호를 확보(읽는 도중 줄이 추가되면 번호가 달라져 이 목록은 믿지 않게 됨)
   const sh = SHEET_();
   const hdr = headerMapCached_();
   const invCol = hdr[normalizeHeaderName_('invoice')];
   const idx = {};
   if (invCol) {
     const last = sh.getLastRow();
+    if (rowVerAtStart) { idx['__rowVer__'] = rowVerAtStart; idx['__last__'] = last; } // ★ v55 — 번호가 없으면(첫 배포 직후) 기록 안 함 → 믿지 않음
     if (last >= 2) {
       const vals = sh.getRange(2, invCol, last - 1, 1).getValues();
       let _dup = false;
@@ -1891,6 +1928,8 @@ function upsertJob_mergeText_(job) {
     let viaIndex = false;
     const dups = [];
     let idxStale = false;
+    let idxTrustNew = 0; // ★ v55 — 새 인보이스로 확정된 경우 새 줄 번호(0 = 확정 못 함 → 예전처럼 열 전체 읽기)
+    let idxKeep = null;  // ★ v55 — 확정에 쓴 목록(새 줄을 더해 다시 저장 → 다음 새 인보이스도 빠르게)
     try {
       const _idx = getJobsInvoiceRowIndex_();
       const _cand = _idx['__skHasDup__'] ? 0 : (Number(_idx[target.trim()]) || 0); // 중복 줄이 있으면 예전 방식(정리 포함)
@@ -1899,14 +1938,29 @@ function upsertJob_mergeText_(job) {
         if (String(_rv[cInv - 1] || '') === target) { rowIdx = _cand; rowVals = _rv; viaIndex = true; }
         else idxStale = true; // 인덱스가 가리킨 줄의 인보이스가 다름 = 줄이 밀림(손으로 정렬·삭제 등)
       }
+      // ★ 2026-11-24 v55(속도 — 새 인보이스 저장 3~6초) — 목록에 이 인보이스가 아예 없고, 목록이 '확실히 최신'이면
+      //   인보이스 열 전체(약 5천 줄)를 다시 읽지 않고 바로 새 줄로 확정.
+      //   확실히 최신 = 목록을 만들기 시작한 시점의 줄 구조 번호가 지금과 같고(그 뒤 줄 추가·삭제·Jobs 손수정 없음)
+      //                + 목록에 적힌 마지막 줄이 지금 시트의 마지막 줄과 같음(번호를 안 바꾸는 삭제까지 대비).
+      //   하나라도 다르거나 목록이 예전 형식이면 예전과 똑같이 열 전체를 읽음.
+      if (!viaIndex && !idxStale && !Object.prototype.hasOwnProperty.call(_idx, target.trim()) && target.trim() && _idx['__rowVer__']) {
+        const _lastNow = sh.getLastRow();
+        if (_idx['__rowVer__'] === _jobsRowVer_() && Number(_idx['__last__']) === _lastNow && _lastNow >= 1) { idxTrustNew = _lastNow + 1; idxKeep = _idx; }
+      }
     } catch (eIdx) {
+      idxTrustNew = 0;
       rowIdx = 0; rowVals = null; viaIndex = false;
       idxStale = true; // 인덱스가 시트 밖(줄 수보다 큰 번호 — 보관 정리로 줄이 줄어든 뒤 등)을 가리키면 읽기 오류 → 낡은 것으로 보고 지움
     }
     if (idxStale) { try { CacheService.getScriptCache().remove('jobsInvRowIdx_v1_meta'); } catch (eRm) { /* 무시 */ } } // 낡은 인덱스를 다른 화면이 계속 쓰지 않게 즉시 지움
 
     let isNewRow = false;
-    if (!viaIndex) {
+    if (!viaIndex && idxTrustNew >= 2) {
+      rowIdx = idxTrustNew;
+      isNewRow = true;
+      ensureSheetRoom_(sh, rowIdx);
+      rowVals = new Array(lastCol).fill('');
+    } else if (!viaIndex) {
       const last = sh.getLastRow();
       if (last >= 2 && cInv >= 1) {
         const colVals = sh.getRange(2, cInv, last - 1, 1).getValues().map(r => String(r[0] || ''));
@@ -1927,7 +1981,7 @@ function upsertJob_mergeText_(job) {
       }
     }
 
-    _ujtMark_('find'); _ujtNote_('줄', viaIndex ? 'idx' : (isNewRow ? 'new' : 'scan'));
+    _ujtMark_('find'); _ujtNote_('줄', viaIndex ? 'idx' : (isNewRow ? (idxTrustNew >= 2 ? 'new+' : 'new') : 'scan')); // ★ v55 — new+ = 열 전체 읽기 생략
     const setByName = (name, val) => {
       const c = hdr[norm(name)];
       if (!c) return;
@@ -2026,8 +2080,29 @@ function upsertJob_mergeText_(job) {
     // ★ v49 — 기존 줄 값만 바뀐 경우(줄 추가·삭제 없음)엔 '인보이스→줄 번호' 인덱스 등 줄 위치 캐시를 지우지 않음
     //   (지우면 다음 저장마다 인보이스 열 전체를 다시 읽어야 함). 목록·sales·열린 배치 캐시는 예전처럼 즉시 지움.
     //   새 줄 추가·중복 줄 삭제가 있으면 예전처럼 전부 지움(bumpVersion_).
-    if (isNewRow || dups.length || idxStale) bumpVersion_(); // ★ 줄이 밀린 걸 발견했으면 예전처럼 전부 지움
+    let _rvNew = '';
+    if (isNewRow || dups.length || idxStale) { // ★ 줄이 밀린 걸 발견했으면 예전처럼 전부 지움 + ★ v55 줄 구조 번호 변경
+      _bumpVersionFast_(); // ★ v56 — bumpVersion_ 과 같은 일(같은 캐시 전부 지움)을 캐시 호출 1번으로
+      // ★ v55(검토 반영) — 확정에 쓴 목록을 다시 저장하려면, 확인한 뒤 지금까지 줄 구조 번호가 그대로여야 함(그 사이 사람이 Jobs 를 고쳤으면 버림).
+      //   다시 저장할 땐 새 줄을 먼저 시트에 확정(flush)한 뒤 번호를 바꿈 → 새 번호를 본 다른 실행은 반드시 새 줄도 봄.
+      const _keepOk = !!(idxKeep && isNewRow && rowIdx === idxTrustNew && !dups.length && _jobsRowVer_() === idxKeep['__rowVer__']);
+      if (_keepOk) { try { SpreadsheetApp.flush(); } catch (eFl) { /* 무시 */ } }
+      _rvNew = _jobsRowVerBump_();
+      if (!_keepOk) idxKeep = null;
+    }
     else _bumpVersionRowsSame_();
+    // ★ v55 — 확실히 최신이던 목록에 방금 추가한 새 줄 하나만 더해 다시 저장(새 줄 번호와 함께) → 바로 다음 새 인보이스도 열 전체 읽기 없이 저장.
+    //   (bumpVersion_ 가 목록을 지운 직후, 아직 잠금을 쥔 채로 — 다른 저장이 끼어들 수 없음.) 실패하면 그냥 다음에 새로 만듦.
+    if (idxKeep && isNewRow && rowIdx === idxTrustNew && !dups.length) {
+      try {
+        const rv = _rvNew;
+        if (rv) {
+          idxKeep[target.trim()] = rowIdx;
+          idxKeep['__rowVer__'] = rv; idxKeep['__last__'] = rowIdx;
+          _cachePutChunked_(CacheService.getScriptCache(), 'jobsInvRowIdx_v1', JSON.stringify(idxKeep), 45);
+        }
+      } catch (eKeep) { /* 무시 */ }
+    }
     _ujtMark_('bump');
     return { ok: true, row: rowIdx };
 
@@ -2037,6 +2112,18 @@ function upsertJob_mergeText_(job) {
     lock.releaseLock();
     _ujtMark_('unlock');
   }
+}
+
+/* ★ 2026-11-25 v56 — bumpVersion_ 과 '완전히 같은 결과'(버전 + 같은 캐시 키 전부 지움)를 캐시 호출 1번(removeAll)으로.
+ *   지울 키 목록은 BatchPicking 의 _bumpVersionKeys_ 가 bumpVersion_ 코드에서 읽은 것(bumpVersionScan_ 과 같은 방식) — 인보이스 목록 키도 포함(지움).
+ *   목록을 못 읽거나(함수 없음·형식 변경) 실패하면 bumpVersion_ 그대로(정확성 우선). */
+function _bumpVersionFast_() {
+  const keys = (typeof _bumpVersionKeys_ === 'function') ? _bumpVersionKeys_() : null;
+  if (!keys || !keys.length) return bumpVersion_();
+  PROP.setProperty('jobsVersion', _nowVer_());
+  __JOBS_BLOCK = null; __HDR_ROW = null;
+  try { CacheService.getScriptCache().removeAll(keys); }
+  catch (e) { bumpVersion_(); }
 }
 
 /* ★ 2026-11-18 v49 — bumpVersion_() 중 '줄 위치·디멘션·BatchCustomers' 캐시는 그대로 두는 버전.
@@ -2090,42 +2177,57 @@ function listJobs_textSafe_() {
   const iInspector = hdr[norm('Inspector')];
   const iInspEnd   = hdr[norm('Insp. End')];
   const lastCol = sh.getLastColumn();
-  // ★ 2026-11-16 v48(로드맵 6-3) — 예전엔 Jobs 전체(11-16 기준 3,425줄 × 53칸 ≈ 18만 칸)를 매번 읽고 보관(archived) 안 된 줄(118줄)만 남겼음
-  //   → 시트가 바쁠 때 이 읽기 한 번이 5~45초(11-16 08:01 작업 목록 미러 45.6초). 이제 '보관' 칸 하나만 먼저 읽어서
-  //   맨 위부터 이어지는 '보관된 줄'은 건너뛰고, 보관 안 된 첫 줄부터만 읽음(약 1/6). 결과는 예전과 똑같음(건너뛴 줄은 원래도 버리던 줄).
-  //   안전장치: 읽는 사이 줄이 늘거나 줄거나 밀리면(보관 정리·삭제·추가·정렬 — 인보이스 순서로 확인) 이번 한 번은 예전처럼 전체를 읽음.
-  //   보관·인보이스 칸이 없거나 읽기 실패해도 전체 읽기.
-  let startRow = 2, invCol = null;
-  if (iArch && iInv) {
+  // ★ 2026-11-25 v56(속도 — 11-25 11:08 작업자 앱 사본 158초 중 목록 계산 140초) — 세 가지:
+  //   ① 필요한 칸만 읽음: 이 목록이 쓰는 칸(아래 i* 21개) 중 가장 오른쪽 칸까지만(지금 시트 기준 53칸 → 21칸).
+  //      칸 위치는 제목 줄로 정해지므로 칸이 추가·이동돼도 맞게 따라감. 결과 값은 예전과 같음(안 쓰던 칸만 안 읽음).
+  //   ② 읽는 사이 줄이 바뀌면(바쁜 시간 새 인보이스 추가 등) 예전엔 곧장 Jobs 전체(약 5천 줄)를 다시 읽었음 →
+  //      이제 '보관 칸 → 보관 안 된 첫 줄부터' 읽기를 한 번 더 시도하고, 그래도 또 바뀌면 그때 예전처럼 전체.
+  //   ③ 단계별 시간 기록(10초 넘으면 로그 [listJobsTiming]).
+  const _ljT0 = Date.now(), _ljP = []; const _ljM = k => _ljP.push(k + '=' + ((Date.now() - _ljT0) / 1000).toFixed(1));
+  const _ljUsed = [iInv, iAmount, iShip, iSku, iTotal, iTruck, iRemarks, iStatus, iPicker, iStart, iEnd, iStartISO, iEndISO,
+                   iCreated, iArchAt, iArch, iMonth, iProcMin, iInsp, iInspector, iInspEnd].filter(c => c);
+  const readCols = _ljUsed.length ? Math.min(lastCol, Math.max.apply(null, _ljUsed)) : lastCol;
+  let startRow = 2, rows = [], _ljDone = false;
+  // ★ v48(로드맵 6-3) — 맨 위부터 이어지는 '보관된 줄'은 건너뛰고 보관 안 된 첫 줄부터만 읽음(결과는 같음 — 건너뛴 줄은 원래도 버리던 줄).
+  //   안전장치: 읽는 사이 줄이 늘거나 줄거나 밀리면(인보이스 순서로 확인) 그 읽기는 버림. 보관·인보이스 칸이 없거나 읽기 실패하면 전체 읽기.
+  for (let _att = 0; !_ljDone && _att < 2 && iArch && iInv; _att++) {
     try {
-      const archCol = sh.getRange(2, iArch, lastRow - 1, 1).getValues();
+      const lr0 = _att === 0 ? lastRow : sh.getLastRow();
+      if (lr0 < 2) { startRow = 2; rows = []; _ljDone = true; break; }
+      const archCol = sh.getRange(2, iArch, lr0 - 1, 1).getValues();
       let k = 0;
       while (k < archCol.length && _ljIsArchived_(archCol[k][0])) k++;
-      if (k > 0) invCol = sh.getRange(2, iInv, lastRow - 1, 1).getValues(); // 아래 '줄이 밀렸는지' 확인용(인보이스 칸 하나)
-      startRow = 2 + k;
-    } catch (eArch) { startRow = 2; invCol = null; }
+      const invCol = k > 0 ? sh.getRange(2, iInv, lr0 - 1, 1).getValues() : null; // '줄이 밀렸는지' 확인용(인보이스 칸 하나)
+      _ljM('arch' + _att + '(' + k + ')');
+      const sr = 2 + k;
+      const rr = sr <= lr0 ? sh.getRange(sr, 1, lr0 - sr + 1, readCols).getValues() : [];
+      _ljM('rows' + _att + '(' + rr.length + ')');
+      if (sr === 2) { startRow = 2; rows = rr; _ljDone = true; break; } // 처음부터 읽음 → 확인 불필요(예전과 같음)
+      let lr2 = -1;
+      try { lr2 = sh.getLastRow(); } catch (eLr) { lr2 = -1; }
+      // 줄이 밀렸는지: 마지막 줄 번호가 같아도(정렬·같은 수의 삭제+추가) 읽은 줄들의 인보이스가 처음 읽은 순서와 하나라도 다르면 밀린 것
+      let moved = !invCol;
+      for (let q = 0; !moved && q < rr.length; q++) {
+        const a = invCol[sr - 2 + q];
+        if (!a || String(a[0]) !== String(rr[q][iInv - 1])) moved = true;
+      }
+      if (lr2 === lr0 && !moved) { startRow = sr; rows = rr; _ljDone = true; }
+      else _ljM('changed' + _att);
+    } catch (eArch) { _ljM('err' + _att); break; }
   }
-  let rows = startRow <= lastRow ? sh.getRange(startRow, 1, lastRow - startRow + 1, lastCol).getValues() : [];
-  if (startRow > 2) {
-    let lr2 = -1;
-    try { lr2 = sh.getLastRow(); } catch (eLr) { lr2 = -1; }
-    // 줄이 밀렸는지: 마지막 줄 번호가 같아도(정렬·같은 수의 삭제+추가) 읽은 줄들의 인보이스가 처음 읽은 순서와 하나라도 다르면 밀린 것
-    let moved = !invCol;
-    for (let q = 0; !moved && q < rows.length; q++) {
-      const a = invCol[startRow - 2 + q];
-      if (!a || String(a[0]) !== String(rows[q][iInv - 1])) moved = true;
-    }
-    if (lr2 !== lastRow || moved) { // 그 사이 줄이 바뀜 → 지금 마지막 줄까지 전체(예전 방식)
-      const lrNow = lr2 >= 0 ? lr2 : lastRow;
-      startRow = 2;
-      rows = lrNow >= 2 ? sh.getRange(2, 1, lrNow - 1, lastCol).getValues() : [];
-    }
+  if (!_ljDone) { // 두 번 연속 바뀜·보관/인보이스 칸 없음·읽기 실패 → 예전처럼 지금 마지막 줄까지 전체(필요한 칸만)
+    let lrNow = lastRow;
+    try { lrNow = sh.getLastRow(); } catch (eLr2) { lrNow = lastRow; }
+    startRow = 2;
+    rows = lrNow >= 2 ? sh.getRange(2, 1, lrNow - 1, readCols).getValues() : [];
+    _ljM('full(' + rows.length + ')');
   }
 
   // ★ 2026-08-06 신규(매니저 요청) — 메인 대시보드(index.html)의 자동보관 규칙을
   //   "검수 다음날 무조건 삭제"에서 "디멘션 저장 시각 기준 영업일 2일 후"로
   //   바꾸기 위해, 각 인보이스의 디멘션 저장 여부·시각을 같이 내려줌.
   const dimsMap = buildDimsExistsMap_();
+  _ljM('dims');
 
   const tz = scriptTz_();
   const jobs = rows.map((r, i) => ({
@@ -2189,6 +2291,8 @@ function listJobs_textSafe_() {
     }
     delete job._rowIndex; // 내부용 필드라 응답에는 안 실어 보냄
   });
+  _ljM('notes' + (needNotes ? '' : '-'));
+  try { if (Date.now() - _ljT0 > 10000) Logger.log('[listJobsTiming] ' + batchNow_() + ' cols=' + readCols + '/' + lastCol + ' ' + _ljP.join(' ') + ' jobs=' + cleaned.length); } catch (eLg) { /* 무시 */ }
 
   return { ok: true, jobs: cleaned };
 }
@@ -3158,11 +3262,20 @@ function onEdit(e) {
     var row   = e.range.getRow();
     var col   = e.range.getColumn();
 
+    // ★ 2026-11-24 v54 — sales 화면에 쓰이는 시트(Jobs·BatchCustomers·Dimensions·DimLinks)를 사람이 고치면
+    //   저장본을 즉시 무효로 하고 sales 사본에 '사람 수정' 표시 → 다음 1분 주기에 바로 다시 계산(예전: 최대 2.5분).
+    //   제목 줄 수정도 포함. 처리는 FirestoreSync v8w salesOnHumanEdit_(없으면 아래 v47 동작만).
+    try { if (sheet.getName() === JOBS_SHEET) _jobsRowVerBump_(); } catch (eRv) { /* 무시 */ } // ★ v55 — Jobs 손수정 → 줄 구조 번호 변경(새 인보이스 빠른 저장이 낡은 목록을 믿지 않게)
+    try { if (typeof salesOnHumanEdit_ === 'function') salesOnHumanEdit_(sheet.getName(), row, col); } catch (eSh) { /* 무시 */ }
     if (row <= 1) return;
     // ★ 2026-11-13 v47 — 사람이 Jobs 시트를 직접 고치면(onEdit 은 사람의 편집에만 옴) 데이터 버전을 바꿔
     //   목록(listJobs)·매출 요약·sales 캐시가 바로 새로 읽게 함(v46·v47 에서 캐시를 길게 쓰므로 보완).
-    try { if (sheet.getName() === JOBS_SHEET) bumpVersionLite_(); } catch (eBv) { /* 무시 */ }
+    try { if (sheet.getName() === JOBS_SHEET && typeof salesOnHumanEdit_ !== 'function') bumpVersionLite_(); } catch (eBv) { /* 무시 */ }
 
+    // ★ 2026-11-24 v54 — 아래 시간→ISO 자동 변환은 Jobs 시트 전용(10·11열 = Start/End Time).
+    //   예전엔 시트 확인이 없어 BatchCustomers 를 손으로 고쳐도(10열 Cleared·11열 MovedToPacking) 12·13열(TakenOut·PackVerified)을
+    //   지우거나 시각을 써넣는 사고가 날 수 있었음(독립 검토에서 발견). Jobs 시트 동작은 예전과 같음.
+    if (sheet.getName() !== JOBS_SHEET) return;
     var isStartTime = (col === 10);
     var isEndTime   = (col === 11);
     if (!isStartTime && !isEndTime) return;
@@ -3301,12 +3414,18 @@ function saveInspection(data) {
     var inspEndAt  = fmtTime(data.inspEndAt || data.inspectedAt);
     var inspector  = String(data.inspector || '').trim();
 
-    var sH = sheet.getRange(1, 19);
-    if (!sH.getValue()) { sH.setValue('Inspection'); sH.setFontWeight('bold'); }
-    var tH = sheet.getRange(1, 20);
-    if (!tH.getValue()) { tH.setValue('Inspector'); tH.setFontWeight('bold'); }
-    var uH = sheet.getRange(1, 21);
-    if (!uH.getValue()) { uH.setValue('Insp. End'); uH.setFontWeight('bold'); }
+    // ★ v57 — 머리글 3칸 확인은 6시간에 한 번(확인·채움 방식은 예전과 같음 — 머리글은 표시용)
+    var _hdrOk = false;
+    try { _hdrOk = CacheService.getScriptCache().get('jobsInspHdrOk_v1') === '1'; } catch (eHc) { _hdrOk = false; }
+    if (!_hdrOk) {
+      var sH = sheet.getRange(1, 19);
+      if (!sH.getValue()) { sH.setValue('Inspection'); sH.setFontWeight('bold'); }
+      var tH = sheet.getRange(1, 20);
+      if (!tH.getValue()) { tH.setValue('Inspector'); tH.setFontWeight('bold'); }
+      var uH = sheet.getRange(1, 21);
+      if (!uH.getValue()) { uH.setValue('Insp. End'); uH.setFontWeight('bold'); }
+      try { CacheService.getScriptCache().put('jobsInspHdrOk_v1', '1', 21600); } catch (eHp) { /* 무시 — 다음에 다시 확인할 뿐 */ }
+    }
 
     targetRows.forEach(function(targetRow) {
       var cell = sheet.getRange(targetRow, 19);
@@ -3367,13 +3486,12 @@ function saveInspection(data) {
       }
 
       if (inspector) {
-        sheet.getRange(targetRow, 20).setValue(inspector);
+        sheet.getRange(targetRow, 20, 1, 2).setValues([[inspector, inspEndAt]]); // ★ v57 — Inspector·Insp. End 한 번에(값은 예전과 같음)
       } else {
         var existing = sheet.getRange(targetRow, 20).getValue();
         if (!existing) sheet.getRange(targetRow, 20).setValue('(Unknown)');
+        sheet.getRange(targetRow, 21).setValue(inspEndAt);
       }
-
-      sheet.getRange(targetRow, 21).setValue(inspEndAt);
     });
     _saveInspMark_('s.write');
 
@@ -3391,7 +3509,8 @@ function saveInspection(data) {
       // ★ v40 — 완료 버튼(새 화면)에서 온 저장이면 사본은 응답 뒤로: '다시 만들 것' 표시(상세 캐시 즉시 무효화) + 목록에 담아
       //   화면이 응답 직후 syncInvoiceMirror(빠른 방식)로 바로 다시 만듦. 그 요청이 실패해도 1분 주기 동기화가 표시된 것을 채움.
       //   그 밖의 모든 경로(__INSP_ML_ 없음)는 예전 그대로 여기서 바로 계산. (BatchPicking.gs __INSP_ML_ 참고)
-      var _ml = (typeof __INSP_ML_ !== 'undefined' && Array.isArray(__INSP_ML_) && typeof _markInvMirrorDirty_ === 'function') ? __INSP_ML_ : null;
+      var _ml = (typeof __INSP_ML_ !== 'undefined' && Array.isArray(__INSP_ML_) && typeof _markInvMirrorDirty_ === 'function'
+        && (typeof _inspMlOn_ !== 'function' || _inspMlOn_())) ? __INSP_ML_ : null; // ★ v57 — 비상 끄기(INSP_ML_OFF=1)를 여기서 확인(03 스캔은 완료 순간에만 읽음)
       // 검토 반영 — '다시 만들 것' 목록은 다른 저장과 겹치면 서로 지울 수 있어 짧게 잠금 안에서 표시. 잠금을 3초 안에 못 잡으면 예전처럼 바로 계산.
       var _mlLock = null;
       if (_ml) { try { _mlLock = LockService.getDocumentLock(); if (!_mlLock.tryLock(3000)) { _mlLock = null; _ml = null; } } catch (eL) { _mlLock = null; _ml = null; } }
@@ -3780,12 +3899,24 @@ function getSalesRepMap_() {
     if (cache.get(SALES_REP_CACHE_KEY_ + '_none')) return null;
     const cachedRaw = _cacheGetChunked_(cache, SALES_REP_CACHE_KEY_);
     if (cachedRaw) { try { return JSON.parse(cachedRaw); } catch (e) { /* 새로 조회 */ } }
-
+    const r = _salesRepRead_();
+    if (!r.ok) return null;
+    _salesRepStore_(cache, r);
+    return r.map;
+  } catch (e) {
+    try { Logger.log('getSalesRepMap_ failed: ' + String(e)); } catch (e2) {}
+    return null;
+  }
+}
+/* ★ 2026-11-24 v54 — 영업 시트에서 담당자 표를 읽는 부분만 따로 뺌(읽는 칸·규칙은 v53 getSalesRepMap_ 와 100% 같음).
+ *   반환: { ok:true, map:{...}|null, ttl } — map=null 이면 '담당자 열 없음'(예전처럼 2분 동안 다시 안 읽음). 읽기 실패: { ok:false } */
+function _salesRepRead_() {
+  try {
     const ss = SpreadsheetApp.openById(SALES_SHEET_ID);
     const sheet = ss.getSheetByName(SALES_SHEET_NAME) || ss.getSheets()[0];
-    if (!sheet) { cache.put(SALES_REP_CACHE_KEY_ + '_none', '1', 120); return null; }
+    if (!sheet) return { ok: true, map: null };
     const lastRow = sheet.getLastRow(), lastCol = sheet.getLastColumn();
-    if (lastRow < 2 || lastCol < 1) { cache.put(SALES_REP_CACHE_KEY_ + '_none', '1', 120); return null; }
+    if (lastRow < 2 || lastCol < 1) return { ok: true, map: null };
 
     // 헤더 행 찾기(pullFromSalesSheet와 같은 방식: 앞 5행 안에서 Invoice 열이 있는 행)
     const top = sheet.getRange(1, 1, Math.min(5, lastRow), lastCol).getValues();
@@ -3797,15 +3928,15 @@ function getSalesRepMap_() {
         if (h === 'invoice#' || h === 'invoice') { hRow = r; colInv = c; break; }
       }
     }
-    if (hRow < 0) { cache.put(SALES_REP_CACHE_KEY_ + '_none', '1', 120); return null; }
+    if (hRow < 0) return { ok: true, map: null };
     const repNames = ['sales', 'salesrep', 'salesperson', 'salesrepresentative', 'rep'];
     for (let c = 0; c < top[hRow].length; c++) {
       if (repNames.indexOf(norm(top[hRow][c])) >= 0) { colRep = c; break; }
     }
-    if (colRep < 0) { cache.put(SALES_REP_CACHE_KEY_ + '_none', '1', 120); return null; }
+    if (colRep < 0) return { ok: true, map: null };
 
     const n = lastRow - (hRow + 1);
-    if (n < 1) { cache.put(SALES_REP_CACHE_KEY_, JSON.stringify({}), SALES_REP_CACHE_TTL_); return {}; }
+    if (n < 1) return { ok: true, map: {} };
     // 필요한 두 열만 읽음(전체 시트를 읽지 않아 빠름)
     const invVals = sheet.getRange(hRow + 2, colInv + 1, n, 1).getDisplayValues();
     const repVals = sheet.getRange(hRow + 2, colRep + 1, n, 1).getDisplayValues();
@@ -3817,12 +3948,41 @@ function getSalesRepMap_() {
       // 같은 인보이스가 여러 줄이면 값이 있는 쪽을 우선(빈 줄이 기존 값을 덮지 않게)
       if (rep || !(inv in map)) map[inv] = rep;
     }
-    try { _cachePutChunked_(cache, SALES_REP_CACHE_KEY_, JSON.stringify(map), SALES_REP_CACHE_TTL_); } catch (e) { /* 캐시 실패해도 정상 진행 */ }
-    return map;
+    return { ok: true, map: map };
   } catch (e) {
-    try { Logger.log('getSalesRepMap_ failed: ' + String(e)); } catch (e2) {}
-    return null;
+    try { Logger.log('_salesRepRead_ failed: ' + String(e)); } catch (e2) {}
+    return { ok: false };
   }
+}
+function _salesRepStore_(cache, r) {
+  try {
+    if (r.map === null) { cache.put(SALES_REP_CACHE_KEY_ + '_none', '1', 120); return; }
+    cache.remove(SALES_REP_CACHE_KEY_ + '_none');
+    _cachePutChunked_(cache, SALES_REP_CACHE_KEY_, JSON.stringify(r.map), SALES_REP_CACHE_TTL_);
+  } catch (e) { /* 캐시 실패해도 정상 진행 */ }
+}
+/* ★ 2026-11-24 v54 — sales 사본 1분 주기에서 영업 시트 담당자 표를 확인(50초에 1번만). 바뀌었으면 true.
+ *   바뀌었을 때만 sales 사본을 다시 계산하므로, 담당자 변경이 최대 약 1~2분 안에 화면에 반영됨(예전: 저장본 5분 + 계산 간격 2.5분).
+ *   읽기 실패·첫 확인은 false(아무것도 바꾸지 않음). 비교는 인보이스 순서와 무관한 지문(정렬 후 MD5). */
+function _salesRepRefresh_(everySec) {
+  try {
+    const cache = CacheService.getScriptCache();
+    if (cache.get('salesRepChk_v1')) return false;
+    cache.put('salesRepChk_v1', '1', Math.max(30, Number(everySec) || 50));
+    const r = _salesRepRead_();
+    if (!r.ok) return false;
+    _salesRepStore_(cache, r);
+    let body = 'null';
+    if (r.map !== null) body = Object.keys(r.map).sort().map(function (k) { return k + '=' + r.map[k]; }).join('\n');
+    const h = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, body, Utilities.Charset.UTF_8).map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
+    const pr = PropertiesService.getScriptProperties();
+    const prev = pr.getProperty('salesRepHash');
+    if (prev === h) return false;
+    pr.setProperty('salesRepHash', h);
+    if (!prev) return false;
+    try { bumpVersionLite_(); } catch (eRm) { /* 무시 */ } // 담당자가 바뀌면 목록 저장본도 버전째 무효(드문 일)
+    return true;
+  } catch (e) { return false; }
 }
 function clearSalesRepCache_() {
   try {
@@ -5818,6 +5978,25 @@ var __JOBS_BLOCK = null, __JOBS_BLOCK_ON = 0;
  *   두 목록은 이미 같은 Jobs 블록(같은 시점의 시트 값)을 같이 쓰므로, 보조표도 같은 시점 값을 쓰면 서로 더 잘 맞음.
  *   켜는 곳: syncSalesMirrors(FirestoreSync)·getSalesOverviewAndToday 만. 저장(bumpVersion*)이 일어나면 즉시 비움. 돌려줄 때는 복사본. */
 var __SALES_MAP_MEMO_ = null;
+/* ★ 2026-11-24 v54 — sales 목록 서버 저장본(캐시) 규칙.
+ *   저장본 유지 시간은 예전 그대로 60초. 오늘 목록 저장본에는 날짜도 붙임(자정이 지나면 옛 날짜 저장본 무시).
+ *   sales 사본 계산(syncSalesMirrors, FirestoreSync v8w)은 저장본을 읽지 않고 항상 새로 계산한 뒤 저장본을 채움(__SALES_CACHE_BYPASS_)
+ *   → 버전이 안 바뀌는 변경(밤사이 자동 정리 등)도 사본에는 다음 계산에서 확실히 반영.
+ *   되돌리기: 스크립트 속성 salesMirrorClassic=on → 사본 계산도 예전처럼 저장본 사용. */
+var __SALES_CACHE_BYPASS_ = false;
+var __SALES_CLASSIC_MEMO_ = null;
+function _salesClassic_() {
+  if (__SALES_CLASSIC_MEMO_ !== null) return __SALES_CLASSIC_MEMO_;
+  let on = false;
+  try { on = String(PropertiesService.getScriptProperties().getProperty('salesMirrorClassic') || '').trim().toLowerCase() === 'on'; } catch (e) { on = false; }
+  __SALES_CLASSIC_MEMO_ = on;
+  return on;
+}
+function _salesCacheTtl_() { return 60; } // ★ v54 검토 반영 — 저장본 유지 시간은 예전 그대로 60초(직접 조회가 예전보다 늦게 반영될 여지를 없앰)
+function _salesCacheRead_(cache, key) {
+  if (__SALES_CACHE_BYPASS_ && !_salesClassic_()) return null;
+  return _cacheGetChunked_(cache, key);
+}
 //   재사용 조건: 같은 Jobs 블록(같은 객체)일 때만 — 이 실행에서 저장(bumpVersion_·bumpVersionLite_)이 있으면 블록이 버려져(__JOBS_BLOCK=null) 자동으로 새로 만듦.
 //   (다른 실행의 저장은 이 실행의 Jobs 블록에도 반영되지 않으므로, 보조표만 새로 읽으면 오히려 두 값이 서로 다른 시점이 됨)
 //   (bumpVersion_ 본문은 BatchPicking 의 빠른 경로가 내용을 읽어 쓰므로 일부러 건드리지 않음)
@@ -6626,15 +6805,18 @@ function getSalesTodayList_impl_() {
     //   저장 후 목록이 옛 값으로 60초간 되돌아가는 경합이 생기지 않음. (버전은 시트 읽기 전에 확보)
     const cacheKey = 'salesToday_cache_v1';
     const verAtStart = getVersion_();
-    const cachedRaw = _cacheGetChunked_(cache, cacheKey); // ★ 2026-09-25 신규 — 95000자류 가드 버그 일괄 수정(청크 캐시)
+    // ★ v54 — 오늘 목록은 날짜에 따라 달라지므로 저장본 표시에 날짜도 붙임(자정이 지나면 옛 날짜 저장본은 자동으로 무시)
+    const dayAtStart = fmtDate_(new Date(), scriptTz_(), 'yyyy-MM-dd');
+    const cachedRaw = _salesCacheRead_(cache, cacheKey); // ★ v54 — sales 사본 계산 중엔 읽지 않음(항상 새로 계산)
     if (cachedRaw) {
       // ★ 2026-10-04 — 캐시 값 앞에 "읽기 시작 시점 버전|"을 붙여 저장. 지금 버전과 다르면(= 그 사이 저장이
       //   있었던 옛 데이터) 무시하고 새로 읽음. 동기화가 저장 직전 데이터를 뒤늦게 캐시에 써도 되돌아가지 않음.
       const bar = cachedRaw.indexOf('|');
-      if (bar > 0 && cachedRaw.substring(0, bar) === getVersion_()) {
+      if (bar > 0 && cachedRaw.substring(0, bar) === getVersion_() + '@' + fmtDate_(new Date(), scriptTz_(), 'yyyy-MM-dd')) {
         try { return JSON.parse(cachedRaw.substring(bar + 1)); } catch (e) { /* 파싱 실패 시 새로 조회 */ }
       }
     }
+    _prof_('td_start');
 
     const sh = SHEET_();
     const hdr = headerMapCached_();
@@ -6798,7 +6980,7 @@ function getSalesTodayList_impl_() {
 
     _prof_('td_loop');
     const out = { ok: true, jobs: jobs, date: today };
-    try { _cachePutChunked_(cache, cacheKey, verAtStart + '|' + JSON.stringify(out), 60); } catch (e) { /* 캐시 실패해도 정상 응답은 계속 진행 */ } // ★ 2026-09-25 신규 — 95000자류 가드 버그 일괄 수정(청크 캐시)
+    try { if (today === dayAtStart) _cachePutChunked_(cache, cacheKey, verAtStart + '@' + dayAtStart + '|' + JSON.stringify(out), _salesCacheTtl_()); } catch (e) { /* 캐시 실패해도 정상 응답은 계속 진행 */ } // ★ 2026-09-25 신규 — 95000자류 가드 버그 일괄 수정(청크 캐시)
     return out;
   } catch (e) {
     return { ok: false, error: String(e && e.message || e), jobs: [] };
@@ -6819,7 +7001,7 @@ function getSalesOverview_impl_() {
     const cache = CacheService.getScriptCache();
     const cacheKey = 'salesOverview_cache_v1';
     const verAtStart = getVersion_();
-    const cachedRaw = _cacheGetChunked_(cache, cacheKey); // ★ 2026-09-25 신규 — 95000자류 가드 버그 일괄 수정(청크 캐시)
+    const cachedRaw = _salesCacheRead_(cache, cacheKey); // ★ v54 — sales 사본 계산 중엔 읽지 않음(항상 새로 계산) // ★ 2026-09-25 신규 — 95000자류 가드 버그 일괄 수정(청크 캐시)
     if (cachedRaw) {
       // ★ 2026-10-04 — 캐시 값 앞에 "읽기 시작 시점 버전|"을 붙여 저장. 지금 버전과 다르면(= 그 사이 저장이
       //   있었던 옛 데이터) 무시하고 새로 읽음. 동기화가 저장 직전 데이터를 뒤늦게 캐시에 써도 되돌아가지 않음.
@@ -6885,6 +7067,7 @@ function getSalesOverview_impl_() {
     const confirmMap = _salesMapMemo_('conf', buildSalesConfirmMap_); // ★ 2026-10-03 신규 — Sales Confirm(Shipping Status 탭)
     _prof_('ov_conf');
     const repMap_ = _salesMapMemo_('rep', getSalesRepMap_); // ★ 2026-10-08 신규 — Sales Rep(null이면 필드 생략)
+    _prof_('ov_rep');
 
     // ★ 2026-10-02 신규(현장 요청) — "🔗 +N" 클릭 시 묶인 오더 팝업에 고객명을
     //   같이 보여주기 위해, 인보이스→고객명(Remarks) 맵을 미리 한 번만 만듦
@@ -6895,7 +7078,10 @@ function getSalesOverview_impl_() {
       if (civ && !invoiceToCustomer_[civ]) invoiceToCustomer_[civ] = remarksVals ? remarksVals[ci][0] : '';
     }
 
-    const jobs = [];
+    // ★ 2026-11-24 v54 — 속도: 예전엔 모든 줄(약 5천 줄)을 화면용 객체로 다 만든 뒤 정렬해서 최근 500건만 남겼음.
+    //   이제 1단계에서 정렬에 필요한 값(Created At·피킹 시작일)만 구해 정렬하고, 2단계에서 최근 500건만 화면용 객체로 만듦.
+    //   정렬 기준·순서(같은 값이면 시트 순서 — 안정 정렬)·내용은 예전과 100% 같음.
+    const cand = [];
     for (let i = 0; i < n; i++) {
       if (archVals) {
         const a = String(archVals[i][0] || '').trim().toLowerCase();
@@ -6903,8 +7089,6 @@ function getSalesOverview_impl_() {
       }
       const invoice = String(invVals[i][0] || '');
       if (!invoice) continue;
-      const shipRaw = shipVals ? shipVals[i][0] : '';
-      const shipDate = shipRaw instanceof Date ? fmtDate_(shipRaw, tz, 'yyyy-MM-dd') : String(shipRaw || '');
       const createdRaw = createdVals ? createdVals[i][0] : '';
       // ★ 2026-08-31 긴급 버그 수정(진짜 원인) — 구글시트가 "2026-08-26 16:53:39"
       //   같은 문자열을 날짜/시간으로 자동 인식해서 내부적으로 Date 타입으로
@@ -6927,6 +7111,24 @@ function getSalesOverview_impl_() {
         if (sv instanceof Date && !isNaN(sv)) pickStart = fmtDate_(sv, tz, 'yyyy-MM-dd');
         else { const s = String(sv || '').trim(); if (/^\d{4}-\d{2}-\d{2}/.test(s)) pickStart = s.slice(0, 10); }
       }
+      cand.push({ i: i, invoice: invoice, createdAt: createdAt, pickStart: pickStart });
+    }
+    // ★ 2026-08-31 긴급 버그 수정 — 총량피킹으로 시작된 오더 중 일부가 실제로
+    //   확인해보니 "Created At"이 비어있었음(원인 미상 — syncBatchJobsStart는
+    //   Status/Picker/Start만 쓰고 Created At은 안 건드림. 이 행들이 정확히
+    //   어떤 경로로 처음 만들어졌는지는 아직 못 찾았지만, 데이터를 함부로
+    //   추측해서 채워넣는 대신 "정렬 목적"으로만 안전하게 보완함).
+    //   Created At이 비어있으면, 이미 확실히 채워져 있는 걸 확인한 StartAtISO
+    //   (=pickStart, 날짜만) 로 대신 정렬 기준을 삼음 — "방금 등록됨"을 놓쳐도
+    //   "방금 피킹 시작됨"은 놓치지 않게 함. 서버가 최근 생성순으로 1차 정렬해서
+    //   내려주면 sales.html이 다시 같은 기준으로 확정 정렬함.
+    const sortKey = j => j.createdAt || j.pickStart || '';
+    cand.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
+    const jobs = [];
+    for (let ci2 = 0; ci2 < cand.length && ci2 < 500; ci2++) {
+      const i = cand[ci2].i, invoice = cand[ci2].invoice, createdAt = cand[ci2].createdAt, pickStart = cand[ci2].pickStart;
+      const shipRaw = shipVals ? shipVals[i][0] : '';
+      const shipDate = shipRaw instanceof Date ? fmtDate_(shipRaw, tz, 'yyyy-MM-dd') : String(shipRaw || '');
       // ★ 2026-08-06 긴급 수정 — 메인 대시보드와 영업 화면이 서로 다른 값을 보이던 문제.
       //
       //   [무엇이 문제였나]
@@ -6999,21 +7201,10 @@ function getSalesOverview_impl_() {
         createdAt: createdAt
       });
     }
-    // ★ 2026-08-31 긴급 버그 수정 — 총량피킹으로 시작된 오더 중 일부가 실제로
-    //   확인해보니 "Created At"이 비어있었음(원인 미상 — syncBatchJobsStart는
-    //   Status/Picker/Start만 쓰고 Created At은 안 건드림. 이 행들이 정확히
-    //   어떤 경로로 처음 만들어졌는지는 아직 못 찾았지만, 데이터를 함부로
-    //   추측해서 채워넣는 대신 "정렬 목적"으로만 안전하게 보완함).
-    //   Created At이 비어있으면, 이미 확실히 채워져 있는 걸 확인한 StartAtISO
-    //   (=pickStart, 날짜만) 로 대신 정렬 기준을 삼음 — "방금 등록됨"을 놓쳐도
-    //   "방금 피킹 시작됨"은 놓치지 않게 함. 서버가 최근 생성순으로 1차 정렬해서
-    //   내려주면 sales.html이 다시 같은 기준으로 확정 정렬함.
-    const sortKey = j => j.createdAt || j.pickStart || '';
-    jobs.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
-
     const out = { ok: true, jobs: jobs.slice(0, 500) }; // 화면이 감당 못 할 정도로 많아지는 것 방지, 최근 500건
     _prof_('ov_loop');
-    try { _cachePutChunked_(cache, cacheKey, verAtStart + '|' + JSON.stringify(out), 60); } catch (e) { /* 캐시 실패해도 정상 응답은 계속 진행 */ } // ★ 2026-09-25 신규 — 95000자류 가드 버그 일괄 수정(청크 캐시)
+    try { _cachePutChunked_(cache, cacheKey, verAtStart + '|' + JSON.stringify(out), _salesCacheTtl_()); } catch (e) { /* 캐시 실패해도 정상 응답은 계속 진행 */ } // ★ 2026-09-25 신규 — 95000자류 가드 버그 일괄 수정(청크 캐시)
+    _prof_('ov_put');
     return out;
   } catch (e) {
     return { ok: false, error: String(e && e.message || e), jobs: [] };
