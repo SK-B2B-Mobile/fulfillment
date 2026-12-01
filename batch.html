@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v41-1124">
+<meta name="sk-build" content="v42-1201">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -3039,12 +3039,14 @@ async function gasCall(op, data){
     const fd = new FormData();
     fd.append('op', op);
     // ★ v31 — 완료 버튼 저장은 "영업 상세 사본은 응답 뒤로" 요청(mirrorLater). 서버가 미뤘으면 응답의 mirrorInv 를 받아 곧바로 따로 갱신 요청.
-    fd.append('data', JSON.stringify(op === 'setPackingMoved' ? Object.assign({}, data || {}, { mirrorLater: 1 }) : (data || {})));
+    // ★ v42 — 03 스캔(logScan)도 같은 방식: 오더가 완료되는 스캔이면 영업 상세 사본은 응답 뒤에 따로(작업자는 기다리지 않음). 검수 결과 쓰기는 그대로 서버 응답 전.
+    const _mlOp = (op === 'setPackingMoved' || op === 'logScan');
+    fd.append('data', JSON.stringify(_mlOp ? Object.assign({}, data || {}, { mirrorLater: 1 }) : (data || {})));
     if(ctrl) timer = setTimeout(() => ctrl.abort(), 25000);
     const res = await fetch(CONFIG.GAS_URL, ctrl ? { method:'POST', body: fd, signal: ctrl.signal } : { method:'POST', body: fd });
     const out = await res.json();
     if(out && !out.ok && out.error === 'batch_deleted') noteDeletedFromRes_(out, data && data.batchId);
-    if(op === 'setPackingMoved' && out && out.ok && Array.isArray(out.mirrorInv)) _bgInvMirror_(out.mirrorInv);
+    if(_mlOp && out && out.ok && Array.isArray(out.mirrorInv)) _bgInvMirror_(out.mirrorInv);
     return out;
   }catch(e){
     console.error('gasCall failed:', op, e);
