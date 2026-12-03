@@ -5,6 +5,12 @@
  * - 헤더 이름 가변(대소문자/공백/특수문자)에도 안전
  * - Amount 저장 수정 (2026-02-19)
  * - 출고 예정 대시보드 (getShipSchedule) 추가 (2026-05-28)
+ * - ★ 2026-12-02 v58(기준 v57): 매출 요약(getRevenueSummary, index 화면 카드) 계산 가볍게 — 결과(합계·건수·날짜별·피커별)는 v57 과 똑같음.
+ *     ① Jobs 시트는 필요한 칸(Amount·Ship Date·Status·Picker가 있는 구간)만 읽기(예전: 모든 칸)
+ *     ② 보관 파일(Archive_Jobs)은 줄 수·칸 수가 그대로면 30분 동안 '완료 오더 목록'을 다시 쓰고 시트를 다시 읽지 않음
+ *        (보관으로 줄이 옮겨지면 줄 수가 바뀌어 바로 다시 읽음). 더하는 순서(Jobs 먼저 → 보관)는 예전과 같아 소수점까지 같은 값.
+ *        보관 파일 안의 값을 손으로 고친 경우(줄 수 그대로)만 최대 30분 늦게 반영.
+ *     12-02 기록: getRevenueSummary 5.2~10.6초 하루 약 30번(index 화면 열 때마다·30분마다).
  * - ★ 2026-12-01 v57(기준 v56): 검수 결과 쓰기(saveInspection) 시트 호출 줄이기 — 결과·순서는 같음.
  *     ① Jobs 머리글 3칸(Inspection·Inspector·Insp. End) 확인은 6시간에 한 번(예전: 저장마다 3번 읽기)
  *     ② 검수자 이름이 있으면 Inspector·Insp. End 두 칸을 한 번에 씀(예전 2번). 12-01 03 완료 순간 검수결과쓰기 9~11.6초 대응.
@@ -4625,10 +4631,12 @@ function getRevenueSummary() {
     //   하므로, Archive_Jobs도 같이 훑어서 합산하도록 수정. 시트마다 헤더 위치가
     //   다를 수 있어(예: 예전 아카이브엔 나중에 추가된 컬럼이 없을 수 있음) 매번
     //   그 시트 자신의 헤더를 다시 읽어서 컬럼 인덱스를 찾음.
-    function accumulateRevenueFrom_(sh) {
-      if (!sh) return;
+    // ★ v58 — 줄마다 [금액, 출고일 문자열, 피커] 만 뽑음(걸러내는 조건·날짜 변환은 v57 과 한 글자도 다르지 않음). 합산은 아래 addRows_ 에서 같은 순서로.
+    function extractRevenueRows_(sh) {
+      const out = [];
+      if (!sh) return out;
       const lastRow = sh.getLastRow();
-      if (lastRow < 2) return;
+      if (lastRow < 2) return out;
       const lastCol = sh.getLastColumn();
       const norm = normalizeHeaderName_;
       const headerRow = _hdrRow_(sh, lastCol);
@@ -4639,17 +4647,21 @@ function getRevenueSummary() {
       const iShip   = localHdr[norm('Ship Date')];
       const iStatus = localHdr[norm('Status')];
       const iPicker = localHdr[norm('Picker')];
-      if (!iAmount || !iShip || !iStatus) return; // 필요한 컬럼이 없는 시트는 안전하게 건너뜀
+      if (!iAmount || !iShip || !iStatus) return out; // 필요한 컬럼이 없는 시트는 안전하게 건너뜀
 
-      const rows = sh.getRange(2, 1, lastRow - 1, lastCol).getValues();
+      // ★ v58 — 필요한 칸이 있는 구간만 읽기(예전: 1번 칸 ~ 마지막 칸 전부). 값·순서는 같음.
+      const cols = [iAmount, iShip, iStatus].concat(iPicker ? [iPicker] : []);
+      const c0 = Math.min.apply(null, cols), c1 = Math.max.apply(null, cols);
+      const rows = sh.getRange(2, c0, lastRow - 1, c1 - c0 + 1).getValues();
+      const oA = iAmount - c0, oS = iShip - c0, oT = iStatus - c0, oP = iPicker ? iPicker - c0 : -1;
       rows.forEach(function(r) {
-        const status = String(r[iStatus - 1] || '').trim().toLowerCase();
+        const status = String(r[oT] || '').trim().toLowerCase();
         if (status !== 'completed') return;
 
-        const amount = parseFloat(r[iAmount - 1]) || 0;
+        const amount = parseFloat(r[oA]) || 0;
         if (amount <= 0) return;
 
-        const shipVal = r[iShip - 1];
+        const shipVal = r[oS];
         if (!shipVal) return;
 
         let shipDateStr = '';
@@ -4668,8 +4680,15 @@ function getRevenueSummary() {
         }
         if (!shipDateStr) return;
 
+        const picker   = String((oP >= 0 ? r[oP] : '') || '').trim() || 'Unknown';
+        out.push([amount, shipDateStr, picker]);
+      });
+      return out;
+    }
+    function addRows_(list) {
+      list.forEach(function(x) {
+        const amount = x[0], shipDateStr = x[1], picker = x[2];
         const monthKey = shipDateStr.slice(0, 7);
-        const picker   = String(r[iPicker - 1] || '').trim() || 'Unknown';
 
         if (!summary[monthKey]) {
           summary[monthKey] = { amount: 0, count: 0, byDate: {}, byPicker: {} };
@@ -4688,8 +4707,28 @@ function getRevenueSummary() {
       });
     }
 
-    accumulateRevenueFrom_(SHEET_());
-    accumulateRevenueFrom_((typeof arcSheet_ === 'function' ? arcSheet_(ARCHIVE_PREFIX + JOBS_SHEET) : _arcMainOrThrow_(ss_(), ARCHIVE_PREFIX + JOBS_SHEET))); // ★ 2026-11-03 — 보관용 파일 전환 시 그쪽(못 열면 오류 응답 — 합계가 조용히 줄지 않게, ArchiveStore.gs)
+    addRows_(extractRevenueRows_(SHEET_()));
+    // 보관 파일 — 못 열면 예전처럼 오류 응답(합계가 조용히 줄지 않게, ArchiveStore.gs)
+    const _arcSh = (typeof arcSheet_ === 'function' ? arcSheet_(ARCHIVE_PREFIX + JOBS_SHEET) : _arcMainOrThrow_(ss_(), ARCHIVE_PREFIX + JOBS_SHEET)); // ★ 2026-11-03 — 보관용 파일 전환 시 그쪽
+    // ★ v58 — 보관 파일의 '완료 오더 목록'은 줄 수·칸 수·시간대가 같으면 30분 동안 다시 씀(보관으로 줄이 옮겨지면 줄 수가 바뀌어 바로 다시 읽음)
+    let _arcRows = null, _arcSig = '';
+    try {
+      if (_arcSh) {
+        let _fid = ''; try { _fid = String(_arcSh.getParent().getId()); } catch (eFid) { _fid = ''; }
+        _arcSig = 'v1|' + _fid + '|' + _arcSh.getSheetName() + '|' + _arcSh.getLastRow() + '|' + _arcSh.getLastColumn() + '|' + tz; // 보관 파일이 바뀌면(다른 파일) 바로 다시 읽음
+        const _ac = _cacheGetChunked_(CacheService.getScriptCache(), 'revArcRows_v1');
+        if (_ac && _ac.indexOf(_arcSig + '\n') === 0) {
+          const _parsed = JSON.parse(_ac.substring(_arcSig.length + 1));
+          if (Array.isArray(_parsed)) _arcRows = _parsed;
+        }
+      }
+    } catch (eArcC) { _arcRows = null; }
+    if (!_arcRows) {
+      _arcRows = extractRevenueRows_(_arcSh);
+      // 금액이 무한대 같은 이상한 값이면(JSON 으로 저장하면 값이 바뀜) 저장하지 않음 — 다음에도 시트에서 읽어 예전과 같은 합계
+      try { if (_arcSig && _arcRows.every(function (x) { return isFinite(x[0]); })) _cachePutChunked_(CacheService.getScriptCache(), 'revArcRows_v1', _arcSig + '\n' + JSON.stringify(_arcRows), 1800); } catch (eArcP) { /* 저장 실패 — 다음에 다시 읽을 뿐 */ }
+    }
+    addRows_(_arcRows);
 
     Object.keys(summary).forEach(function(k) {
       summary[k].amount = Math.round(summary[k].amount * 100) / 100;
