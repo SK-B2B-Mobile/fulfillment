@@ -1611,11 +1611,20 @@ function _stopInvoiceDetailSub(){
 }
 // 반환: 미러에서 실시간으로 받았으면 true, 못 받았으면(문서가 아직 없거나
 // Firestore 연결 자체가 안 됐으면) false — 호출부가 false일 때만 기존 방식으로 폴백.
+// ★ 2026-12-02 v10(속도 — 로드맵 8단계) — 상세 팝업: 사본(미러)이 있으면 최대 2.5초까지 기다렸다가 사본으로 바로 보여줌.
+//   예전엔 0.4초 안에 첫 값이 안 오면(Firestore 첫 응답은 보통 0.3~1초) 무거운 직접 조회(서버 5~24초, 12-02 ⚠실패 포함)로 넘어갔음.
+//   문서가 없거나 구독 오류면 기다리지 않고 바로 직접 조회(예전과 같음). 사본 내용·갱신 방식은 예전 사본 경로와 같음(서버 쓰기 때 갱신 +
+//   목록과 다르면 바로잡기 _reconcileMovedWithList_). 기다리는 사이 팝업을 닫거나 다른 인보이스를 열면 그 조회는 버림(_invOpenTok).
+const _INV_MIRROR_WAIT_MS_ = 2500;
+let _invOpenTok = 0;
 function subscribeInvoiceDetailMirror_(inv, onData){
+  const _tok = _invOpenTok;
   return new Promise((resolve) => {
     if (!window._subscribeMirror) { resolve(false); return; }
     let settled = false;
-    _invDetailUnsub = window._subscribeMirror('salesInvDetail_' + inv, (payload) => {
+    const _dp = 'salesInvDetail_' + inv;
+    try{ if(window._mirrorNoData) delete window._mirrorNoData[_dp]; }catch(eN){} // ★ v10 — 지난번 '문서 없음' 표시가 남아 있으면 지우고 이번 구독 결과로 판단
+    _invDetailUnsub = window._subscribeMirror(_dp, (payload) => {
       // ★ 2026-09-24 버그 수정 — 예전엔 payload.ok가 false(예: 그 당시엔 실제로
       //   못 찾았거나 일시적 오류였던 경우)여도 무조건 "실시간으로 받았다"로
       //   처리해서 settled/resolve(true)만 하고 onData는 안 불렀음. 그 결과
@@ -1633,11 +1642,17 @@ function subscribeInvoiceDetailMirror_(inv, onData){
         if (!settled) { settled = true; resolve(false); }
       }
     });
-    // 문서가 아직 한 번도 안 만들어진(=이 인보이스를 한 번도 조회/수정한 적
-    // 없는) 인보이스일 수 있으므로, 짧게 기다렸다가 응답이 없으면 폴백.
-    // (이 조회 자체가 서버에 최초로 미러 문서를 만들게 되므로, 다음번부터는
-    // 실시간 구독이 정상 작동함.)
-    setTimeout(() => { if (!settled) { settled = true; resolve(false); } }, 400);
+    // ★ v10 — 문서가 없거나(처음 보는 인보이스) 구독 오류면 _subscribeMirror 가 '문서 없음' 표시를 남김 → 그때는 바로 직접 조회.
+    //   첫 값이 오는 중이면 최대 2.5초까지 기다림(예전 0.4초). 그래도 안 오면 예전처럼 직접 조회.
+    const _t0 = Date.now();
+    const _poll = () => {
+      if (settled) return;
+      let noDoc = false;
+      try{ noDoc = !!(window._mirrorNoData && window._mirrorNoData[_dp]); }catch(eN){}
+      if (noDoc || _tok !== _invOpenTok || Date.now() - _t0 >= _INV_MIRROR_WAIT_MS_) { settled = true; resolve(false); return; }
+      setTimeout(_poll, 50);
+    };
+    setTimeout(_poll, 50);
   });
 }
 
@@ -4696,6 +4711,7 @@ async function saveDimsReal(){
 async function openInvoice(inv){
   inv = String(inv||'').trim().toUpperCase();
   if (!inv) return;
+  const _myTok = ++_invOpenTok; // ★ v10 — 이번 열기 번호(기다리는 사이 다른 인보이스를 열거나 닫으면 이 조회 결과는 버림)
   _stopInvoiceDetailSub(); // ★ 세션A — 이전에 열려있던 인보이스 구독은 반드시 먼저 해제
 
   const overlay = document.getElementById('detail-overlay');
@@ -4718,6 +4734,7 @@ async function openInvoice(inv){
     renderDetail(payload);
   });
   if (gotLive) return;
+  if (_myTok !== _invOpenTok) return; // ★ v10 — 그 사이 닫았거나 다른 인보이스를 열었음 → 무거운 직접 조회 안 함
 
   // 폴백 — 미러 문서가 아직 없거나(최초 조회) Firestore 연결 자체가 안 된 경우.
   // 이 조회로 서버가 미러 문서를 새로 만들어주므로, 다음번 열람부터는 위
@@ -4727,6 +4744,7 @@ async function openInvoice(inv){
   //   Apps Script 실행기록 로그 없이도 여기서 바로 원인(어느 단계가 느린지) 확인 가능.
   const _clientT0 = performance.now();
   const res = await gasGetWithRetry({ op:'getSalesInvoiceDetail', invoice: inv });
+  if (_myTok !== _invOpenTok) return; // ★ v10 — 응답을 기다리는 사이 닫았거나 다른 인보이스를 열었음 → 덮어쓰지 않음
   const _clientMs = Math.round(performance.now() - _clientT0);
   if (Array.isArray(res && res.diag)) {
     console.log('%c[진단] invoice=' + inv + ' 클라이언트 왕복 총 ' + _clientMs + 'ms (서버 내부 단계별 아래)', 'font-weight:bold;color:#0a7;');
@@ -5115,6 +5133,7 @@ function closeDetailCard(){
   if (CURRENT_ORDER && CURRENT_ORDER.invoice){ delete _putkDraft[CURRENT_ORDER.invoice]; delete _putkEditing[CURRENT_ORDER.invoice]; delete _putkTried[CURRENT_ORDER.invoice]; }
   // ★ 2026-08-06 — 팝업만 닫음. 검색어와 목록 위치는 그대로 두어서,
   //   여러 건을 연속으로 처리할 때 매번 다시 찾지 않아도 되게 함.
+  _invOpenTok++; // ★ v10 — 닫는 동안 아직 오고 있던 조회 결과는 버림
   _stopInvoiceDetailSub(); // ★ 세션A 신규 — 모달을 닫으면 실시간 구독도 반드시 해제(누수 방지)
   document.getElementById('detail-overlay').classList.remove('show');
   document.getElementById('detail-card').classList.remove('show');
