@@ -1,5 +1,8 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-04 v64(기준 v63) — 매니저 '종료 시각 지정'(End at…): 작업자가 다 끝내고 End 를 깜빡한 세션을 화면에서 실제 끝난 시각으로 닫음.
+ *   시트를 손으로 고치지 않아도 종료 시각·소요시간(F열)·기록(G열: 누가·언제 지정했는지)이 함께 정확히 적힘. 로그인 세션 필수.
+ *   안전장치: 그 배치·작업자의 '열린' 세션만, 화면이 본 시작 시각과 같은 세션만, 시작 이후~지금(+2분) 사이 시각만 허용.
  * ★ 2026-12-04 v63(기준 v62) — 퇴근 때 '종료'를 안 눌러도 피킹이 다음날 그대로 이어짐(사장님 지시).
  *   예전: 열린 세션이 4시간 지나면 '피킹 중' 목록에서 빠져서, 다음날 아침 화면이 시작 전 상태로 보였고 → 다시 시작하면 '강제종료 후 새로 시작'으로 끊겼음.
  *   이제: 7일 안에 시작한 열린 세션은 계속 '피킹 중'(날짜를 넘긴 것은 '이어서'). 시간은 근무시간 기준(전날 시작~17:30 + 다음날 08:30~종료, 점심 제외).
@@ -843,6 +846,25 @@ function calcWorkMinutes_(startVal, endVal) {
 function pickSameDay_(a, b) {
   const tz = batchTz_();
   return fmtDate_(a, tz, 'yyyy-MM-dd') === fmtDate_(b, tz, 'yyyy-MM-dd');
+}
+// ★ v64 — '종료 시각 지정'(End at) 을 쓸 수 있는 계정: 스크립트 속성 PICK_END_AT_USERS(쉼표로 여러 명, Users 시트 ID). 없으면 'david'.
+//   그리고 Users 시트에서 지금도 활성 계정인지 다시 확인(fbToken_ 과 같은 방식).
+function pickEndAtAllowed_(sess) {
+  try {
+    const id = String((sess && sess.id) || '').trim();
+    if (!id) return false;
+    let list = 'david';
+    try { list = PropertiesService.getScriptProperties().getProperty('PICK_END_AT_USERS') || 'david'; } catch (eP) { /* 기본값 */ }
+    const ok = list.split(',').map(x => x.trim().toLowerCase()).filter(Boolean).indexOf(id.toLowerCase()) >= 0;
+    if (!ok) return false;
+    if (typeof usersSheet_ === 'function' && typeof isUserActive_ === 'function') {
+      const us = usersSheet_(); const ul = us.getLastRow();
+      const rows = ul >= 2 ? us.getRange(2, 1, ul - 1, 5).getValues() : [];
+      const r = rows.find(x => String(x[0] || '').trim() === id);
+      if (!r || !isUserActive_(r[4])) return false;
+    }
+    return true;
+  } catch (e) { return false; }
 }
 // ★ v63 — 열린(종료 안 누른) 세션을 '계속 진행 중'으로 보는 기간. 이보다 오래된 것은 실수로 남은 기록으로 보고 예전처럼 강제종료 안내.
 var PICK_CARRY_MS_ = 7 * 24 * 60 * 60 * 1000;
@@ -4953,8 +4975,10 @@ function logPickTimingCore_(data) {
       //   세션이 있으면 새로 시작하지 못하게 막음. LockService로 감싸져 있어
       //   이 체크와 appendRow 사이에 다른 요청이 끼어들 수 없음(원자적 처리).
       const last0 = sh.getLastRow();
+      let _rowsAll0 = []; // ★ v64 — 아래 '다른 배치에 열린 세션' 안내에 씀
       if (last0 >= 2) {
         const rows0 = sh.getRange(2, 1, last0 - 1, 7).getValues();
+        _rowsAll0 = rows0;
         for (let i = 0; i < rows0.length; i++) {
           const hasEnd = (rows0[i][4] !== '' && rows0[i][4] !== null && rows0[i][4] !== undefined);
           if (String(rows0[i][0]) === String(data.batchId) && String(rows0[i][1]) === String(data.worker) && !hasEnd) {
@@ -5009,6 +5033,17 @@ function logPickTimingCore_(data) {
       //   → 저장할 칸의 서식을 '텍스트'로 고정해서 입력값이 그대로 남게 함.
       const _ptRow = sh.getLastRow() + 1;
       try { sh.getRange(_ptRow, 3).setNumberFormat('@'); } catch (e) { /* 서식 실패해도 저장은 진행 */ }
+      // ★ v64 — 같은 작업자가 '다른 배치'에 열어 둔 세션(7일 이내)이 있으면 알려 줌(막지는 않음 — 매니저가 End at 으로 정리)
+      const otherOpen = [];
+      try {
+        _rowsAll0.forEach(r0 => {
+          if (String(r0[1]) !== String(data.worker) || String(r0[0]) === String(data.batchId)) return;
+          if (r0[4] !== '' && r0[4] !== null && r0[4] !== undefined) return;
+          if (!pickOpenAlive_(r0[3])) return;
+          otherOpen.push({ batchId: String(r0[0]), pageRange: fixPageRange_(r0[2]), start: pickStartLabel_(r0[3]) });
+        });
+      } catch (eOO) { /* 안내용일 뿐 */ }
+      const _startNowMs = Date.now();
       sh.appendRow([data.batchId, data.worker, data.pageRange || '', batchNow_(), '', '', data.allowRepick ? '↻ repick (manager approved)' : '']);
       // ★ 2026-08-06 신규 — 작업자가 "▶ 피킹 시작"을 누른 이 순간이 실제 피킹 시작.
       //   스캔은 분류 단계일 뿐이라 스캔 유무로 판단하면 안 됨(매니저 확인 사항).
@@ -5016,7 +5051,7 @@ function logPickTimingCore_(data) {
       //   화면이 창고 실제 상황과 같은 값을 보이게 함. 이미 시작/완료된 건과
       //   사람이 직접 배정한 건은 건드리지 않음.
       // ★ 2026-10-28 — syncBatchJobsStart(Jobs 시트 갱신)는 락을 쥔 채 실행하면 다른 작업자 요청을 오래 막으므로 락 밖(logPickTiming 래퍼)에서 실행.
-      return { ok: true };
+      return { ok: true, startMs: _startNowMs, otherOpen: otherOpen }; // ★ v64 — 화면이 이 세션의 시작 시각을 기억(End 때 같은 세션인지 확인)
     }
     if (data.action === 'end') {
       const last = sh.getLastRow();
@@ -5024,6 +5059,11 @@ function logPickTimingCore_(data) {
         const rows = sh.getRange(2, 1, last - 1, 6).getValues();
         for (let i = rows.length - 1; i >= 0; i--) {
           if (String(rows[i][0]) === String(data.batchId) && String(rows[i][1]) === String(data.worker) && !rows[i][4]) {
+            // ★ v64 — 화면이 기억한 시작 시각과 다른 세션이면 닫지 않음(그사이 매니저가 End at 으로 닫고 새 세션이 시작된 경우 — 엉뚱한 세션을 닫지 않게)
+            const _ws = Number(data.startMs);
+            if (_ws && Object.prototype.toString.call(rows[i][3]) === '[object Date]' && !isNaN(rows[i][3]) && Math.abs(rows[i][3].getTime() - _ws) > 2000) {
+              return { ok: false, error: 'session_changed' };
+            }
             // ★ 2026-08-18 수정 — 근무시간 기준 계산으로 교체(위 force-close와 동일 함수).
             //   평소(당일 종료) 케이스는 근무시간 안에서 끝나므로 예전 계산과 결과가 같음.
             let endTs = batchNow_();
@@ -5042,6 +5082,37 @@ function logPickTimingCore_(data) {
             return { ok: true, durationMinutes: mins };
           }
         }
+      }
+      return { ok: false, error: 'no open pick timing found' };
+    }
+    // ★ v64 — 매니저 '종료 시각 지정'. 작업자가 피킹을 다 끝내고도 End 를 안 누른 세션을, 실제 끝난 시각으로 닫음.
+    if (data.action === 'endAt') {
+      const sess = (typeof validateSession_ === 'function') ? validateSession_(data.token) : null;
+      if (!sess) return { ok: false, error: 'session expired' };
+      if (!pickEndAtAllowed_(sess)) return { ok: false, error: 'not_manager' };
+      const endAtMs = Number(data.endAtMs);
+      const nowMsE = Date.now();
+      if (!isFinite(endAtMs) || endAtMs <= 0) return { ok: false, error: 'bad_end_time' };
+      if (endAtMs > nowMsE + 2 * 60 * 1000) return { ok: false, error: 'end_in_future' };
+      const lastE = sh.getLastRow();
+      if (lastE < 2) return { ok: false, error: 'no open pick timing found' };
+      const rowsE = sh.getRange(2, 1, lastE - 1, 7).getValues();
+      for (let i = rowsE.length - 1; i >= 0; i--) {
+        const r = rowsE[i];
+        if (String(r[0]) !== String(data.batchId) || String(r[1]) !== String(data.worker)) continue;
+        if (r[4] !== '' && r[4] !== null && r[4] !== undefined) continue; // 이미 닫힌 세션은 건드리지 않음
+        const st = r[3];
+        if (!(Object.prototype.toString.call(st) === '[object Date]' && !isNaN(st))) return { ok: false, error: 'bad_start_time' };
+        const wantStart = Number(data.startMs);
+        if (wantStart && Math.abs(st.getTime() - wantStart) > 2000) return { ok: false, error: 'session_changed' }; // 그사이 다른 세션으로 바뀜 → 다시 확인
+        if (endAtMs <= st.getTime()) return { ok: false, error: 'end_before_start', start: fmtDate_(st, batchTz_(), 'yyyy-MM-dd HH:mm') };
+        const endDate = new Date(endAtMs);
+        const endTs = fmtDate_(endDate, batchTz_(), 'yyyy-MM-dd HH:mm:ss');
+        const mins = calcPickMinutes_(st, endDate);
+        const who = String(sess.id || sess.name || 'unknown');
+        const note = (String(r[6] || '') ? String(r[6]) + ' · ' : '') + '⏱ manager-set end by ' + who + ' (' + fmtDate_(new Date(nowMsE), batchTz_(), 'MM-dd HH:mm') + ')';
+        sh.getRange(i + 2, 5, 1, 3).setValues([[endTs, mins, note]]);
+        return { ok: true, durationMinutes: mins, end: endTs };
       }
       return { ok: false, error: 'no open pick timing found' };
     }
@@ -5104,6 +5175,7 @@ function getActivePickers(batchId) {
             worker: String(r[1] || ''), pageRange: fixPageRange_(r[2]), start: (!_hasEnd && pickStartLabel_(r[3])) || pickHHmm_(r[3]), end: _hasEnd ? pickHHmm_(r[4]) : '',
             mins: (r[5] === '' || r[5] === null || r[5] === undefined) ? '' : Number(r[5]),
             open: !_hasEnd, forced: String(r[6] || '').indexOf('force-closed') >= 0,
+            startMs: (Object.prototype.toString.call(r[3]) === '[object Date]' && !isNaN(r[3])) ? r[3].getTime() : 0, // ★ v64 — 종료 시각 지정 때 같은 세션인지 확인용
           });
         } catch (eS) { /* 한 줄 실패해도 나머지는 표시 */ }
         const worker = r[1];
@@ -5116,7 +5188,7 @@ function getActivePickers(batchId) {
           if (pickOpenAlive_(startTs, nowMs)) {
             active[worker] = pickStartLabel_(startTs);
             activeInfo[worker] = { start: active[worker], startMs: startTs.getTime(), carried: !pickSameDay_(startTs, new Date()),
-              pageRange: pageRange, workMinutes: calcPickMinutes_(startTs, new Date()) };
+              pageRange: pageRange, workMinutes: calcPickMinutes_(startTs, new Date()), computedAtMs: Date.now() }; // ★ v64 computedAtMs — 화면 시계 기준점
           }
         }
         if (worker && pageRange) {
@@ -5196,8 +5268,12 @@ function getBatchKPI(batchId) {
     //   새 기준: 이 세션 시작 ~ 같은 사람의 다음 세션 시작 직전까지.
     //   다음 세션이 없으면 지금까지. 구간이 겹치지 않아 중복 집계도 없음.
     const rawSessions = [];
+    // ★ v64 — 작업자별 가장 늦은 세션 시작(모든 배치). 열린 세션보다 나중에 시작한 세션이 있으면 그 열린 세션은 '이어서'가 아니라 '종료 안 누름'.
+    const _ptAll = ptLast >= 2 ? pt.getRange(2, 1, ptLast - 1, 7).getValues() : [];
+    const _latestStart = {};
+    _ptAll.forEach(r => { const st = r[3]; if (Object.prototype.toString.call(st) === '[object Date]' && !isNaN(st)) { const k = String(r[1] || '').trim().toUpperCase(); _latestStart[k] = Math.max(_latestStart[k] || 0, st.getTime()); } });
     if (ptLast >= 2) {
-      pt.getRange(2, 1, ptLast - 1, 7).getValues().forEach(r => {
+      _ptAll.forEach(r => {
         if (String(r[0]) !== String(batchId)) return;
         const worker = r[1];
         const workerKey = String(worker || '').trim().toUpperCase();
@@ -5219,8 +5295,9 @@ function getBatchKPI(batchId) {
           open: isNaN(endMs) && !isNaN(startMs),
           // ★ v63 — 날짜를 넘겨 이어지는 세션도 '진행중'(근무시간 기준 경과). 7일 넘게 열린 것만 '종료 안 누름'.
           openMinutes: (isNaN(endMs) && !isNaN(startMs) && pickOpenAlive_(startTs)) ? calcPickMinutes_(startTs, new Date()) : 0,
-          openCarried: (isNaN(endMs) && !isNaN(startMs) && pickOpenAlive_(startTs) && !pickSameDay_(startTs, new Date())),
-          openStale: (isNaN(endMs) && !isNaN(startMs) && !pickOpenAlive_(startTs)),
+          openCarried: (isNaN(endMs) && !isNaN(startMs) && pickOpenAlive_(startTs) && !pickSameDay_(startTs, new Date()) && !((_latestStart[workerKey] || 0) > startMs + 1000)),
+          openStale: (isNaN(endMs) && !isNaN(startMs) && (!pickOpenAlive_(startTs) || ((_latestStart[workerKey] || 0) > startMs + 1000))),
+          endDay: (!isNaN(endMs) && !isNaN(startMs) && !pickSameDay_(startTs, endTs)) ? fmtDate_(endTs, batchTz_(), 'MM-dd') : '', // ★ v64 — 날짜를 넘겨 끝난 세션은 날짜 표시
           startDay: !isNaN(startMs) ? fmtDate_(startTs, batchTz_(), 'MM-dd') : '',
           note: String(r[6] || ''), // ★ 2026-08-18 신규 — 강제종료(전날 미종료) 등 감사용 메모
           totalSku: 0, totalQty: 0,
