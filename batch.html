@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v43-1203">
+<meta name="sk-build" content="v44-1203">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -1483,6 +1483,7 @@ function authIsLoggedIn(){
   return !!tok && Date.now() < exp;
 }
 function authClear(){
+  try{ if(typeof window._dwSignOut === 'function') window._dwSignOut(); if(typeof _dw !== 'undefined'){ _dw.gen++; _dw.signedAt = 0; _dw.uid = ''; _dw.offOk = false; } }catch(eDw){} // ★ v44
   localStorage.removeItem(AUTH_TOKEN_KEY);
   localStorage.removeItem(AUTH_NAME_KEY);
   localStorage.removeItem(AUTH_DEPT_KEY);
@@ -2728,7 +2729,7 @@ document.addEventListener('DOMContentLoaded', function(){
      ═══════════════════════════════════════════════════════════ -->
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-  import { getFirestore, doc, onSnapshot, setDoc, increment, serverTimestamp, collection, query, where, deleteDoc, waitForPendingWrites } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+  import { getFirestore, doc, onSnapshot, setDoc, increment, serverTimestamp, collection, query, where, deleteDoc, waitForPendingWrites, runTransaction } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
   const firebaseConfig = {
     apiKey: "AIzaSyBG4HmlCg4CoJPoCbOi-ZE6wQwY2u88XeA",
@@ -2861,6 +2862,82 @@ document.addEventListener('DOMContentLoaded', function(){
     window._presencePut = function(deviceId, body){
       return setDoc(doc(db, 'mirror', 'presence_' + String(deviceId)), Object.assign({}, body, { kind: 'presence', deviceId: String(deviceId), at: serverTimestamp() }));
     };
+
+    /* ★ 2026-12-03 v44 — B단계 '화면 직접 저장'(03 분류 스캔). 서버 스위치(storeMeta/config cw03)가 켜지고 이 계정이 대상일 때만 쓰임.
+     *   서버(ScanStore v10)의 ss3Txn_ 과 같은 일: 문서 읽기 → 한 줄 붙이기(또는 취소 표시) → 읽은 버전일 때만 쓰기(Firestore 트랜잭션).
+     *   스위치 문서·배치 표시 문서도 같은 트랜잭션에서 읽음 → 스위치가 바뀌거나 배치가 삭제 표시되면 커밋되지 않음(설계서 4장·11장 B1·M6).
+     *   여기서 던지는 오류의 fb 값 = 서버로 넘기는 이유(통계용). 쓰는 칸은 규칙이 허용하는 6칸뿐(rowsJson·ids·dirty·rev·updatedAt·updatedMs). */
+    //   로그인 모듈은 직접 저장이 켜졌을 때만 불러옴(꺼져 있으면 v43 과 똑같이 아무것도 안 불러옴). 로그인은 이 탭의 메모리에만(새로고침·로그아웃하면 사라짐).
+    let _dwAuth = null, _dwAuthMod = null, _dwAuthLoading = null;
+    const _dwLoadAuth = () => {
+      if(_dwAuth) return Promise.resolve(_dwAuth);
+      if(!_dwAuthLoading){
+        _dwAuthLoading = import("https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js").then(m => {
+          _dwAuthMod = m;
+          _dwAuth = m.initializeAuth(fbApp, { persistence: m.inMemoryPersistence });
+          return _dwAuth;
+        }).catch(e => { _dwAuthLoading = null; throw e; });
+      }
+      return _dwAuthLoading;
+    };
+    window._dwSignIn = async function(customToken){
+      const a = await _dwLoadAuth();
+      const cred = await _dwAuthMod.signInWithCustomToken(a, customToken);
+      const r = await cred.user.getIdTokenResult();
+      // 발급 시각은 초 단위로 잘려 있음(최대 1초 이르게 보임) → 0.5초 보정
+      return { uid: cred.user.uid, serverMs: Date.parse(r.issuedAtTime) + 500 };
+    };
+    window._dwSignOut = function(){ try{ return (_dwAuth && _dwAuthMod) ? _dwAuthMod.signOut(_dwAuth) : Promise.resolve(); }catch(e){ return Promise.resolve(); } };
+    window._dwUid = function(){ const u = _dwAuth && _dwAuth.currentUser; return u ? u.uid : ''; };
+    const _dwErr = (fb) => { const e = new Error('dw_' + fb); e.fb = fb; return e; };
+    window._dwTx = function(p){
+      // p = { batchId, invoice, uid, kind:'add'|'undo', scanId, nowMs:()=>number, fmt:(ms,tz)=>string, row12:[12칸](add) }
+      const cfgRef = doc(db, 'storeMeta', 'config');
+      const metaRef = doc(db, 'storeMeta', p.metaId);
+      const ref = doc(db, 'scanProg', p.docId);
+      return runTransaction(db, async (tx) => {
+        const [cs, ms, ds] = await Promise.all([tx.get(cfgRef), tx.get(metaRef), tx.get(ref)]);
+        if(!cs.exists()) throw _dwErr('off');
+        const c = cs.data() || {};
+        const users = Array.isArray(c.cwUsers) ? c.cwUsers : [];
+        if(c.r03 !== 'fs' || c.cw03 !== true || !(c.cwAll === true || users.indexOf(p.uid) >= 0)) throw _dwErr('off');
+        if(typeof c.g03 !== 'number' || typeof c.tz !== 'string' || !c.tz) throw _dwErr('cfg');
+        if(!ms.exists()) throw _dwErr('meta');
+        const m = ms.data() || {};
+        if(m.deleted === true || Number(m.epoch) !== Number(c.e03)) throw _dwErr('meta');
+        if(!ds.exists()) throw _dwErr('nodoc');
+        const d = ds.data() || {};
+        if(Number(d.round) !== 3 || Number(d.epoch) !== Number(c.e03) || Number(d.scanGen) !== Number(c.g03)) throw _dwErr('gen');
+        if(String(d.batchId == null ? '' : d.batchId).trim() !== String(p.batchId).trim() || String(d.invoice == null ? '' : d.invoice).trim() !== String(p.invoice || '').trim()) throw _dwErr('docid');
+        let rows;
+        try{ rows = JSON.parse(d.rowsJson || '[]'); }catch(e){ throw _dwErr('parse'); }
+        const ids = Array.isArray(d.ids) ? d.ids.map(String) : null;
+        if(!Array.isArray(rows) || !ids || ids.length !== rows.length) throw _dwErr('shape');
+        const now = p.nowMs();
+        if(p.kind === 'add'){
+          if(ids.indexOf(p.scanId) >= 0) return { dup: true, rows: rows };
+          if(rows.length + 1 > 6000) throw _dwErr('size');
+          const row = p.row12.slice(0, 12);
+          row[1] = p.scanId;
+          row[2] = p.fmt(now, c.tz);
+          row.push(1);
+          rows.push(row);
+          ids.push(p.scanId);
+        } else {
+          const r = rows.find(x => Array.isArray(x) && String(x[1]) === p.scanId);
+          if(!r) throw _dwErr('norow');
+          r[10] = 'undone';
+          if(!r[12]) r[12] = 2;
+        }
+        const rowsJson = JSON.stringify(rows);
+        const u8 = (s) => { let n = s.length; for(let i = 0; i < s.length; i++){ if(s.charCodeAt(i) > 127) n += 2; } return n; }; // 서버 ssUtf8Len_ 과 같은 계산
+        if(u8(rowsJson) + u8(String(d.repliesJson || '{}')) + ids.join('').length > 950000 || rowsJson.length >= 900000) throw _dwErr('size');
+        const rev = Math.max((Number(d.rev) || 0) + 1, now);
+        tx.update(ref, { rowsJson: rowsJson, ids: ids, dirty: true, rev: rev, updatedAt: p.fmt(now, c.tz), updatedMs: now });
+        return { dup: false, rows: rows };
+      }, { maxAttempts: 5 });
+    };
+
     window._fsWaitPending = function(){ return waitForPendingWrites(db); }; // ★ v36 — 새 버전 자동 반영 직전, Firestore 로 보내는 중인 것이 끝날 때까지(최대 3초)
     window._presenceDelete = function(deviceId){ return deleteDoc(doc(db, 'mirror', 'presence_' + String(deviceId))); };
     window._presenceSubscribe = function(onUpdate, onError){
@@ -3029,6 +3106,228 @@ function _bgInvMirror_(list){
     });
   }catch(e){ /* 무시 — 사본은 1분 주기 동기화가 채움 */ }
 }
+// ═══════════════════════════════════════════════════════════
+// ★ 2026-12-03 v44 — B단계 '화면 직접 저장'(03 분류 스캔). 설계서: Firestore 쓰기 전환 설계서 (B단계)
+//   서버 스위치(storeMeta/config 의 cw03)가 켜지고 이 계정이 대상(cwAll 또는 cwUsers)일 때만 동작. 꺼져 있으면 v43 과 100% 같음.
+//   흐름: 스캔 번호(UUID)를 화면이 만듦 → Firestore 트랜잭션으로 직접 저장(서버와 같은 줄 모양) → 실패하면 같은 번호로 예전 logScan
+//         (서버가 같은 번호면 다시 넣지 않음) → 저장 뒤 서버 알림(scanNotify: 캐시 비움·검수 반영 — 바로 보냄, 배치당 동시 1개 + 대기 1개로 묶음).
+//   자동 보호: Firebase 로그인 안 됨·기기 시계 60초 넘게 틀림·1분 안 3번 연속 오류 → 이 기기는 예전 방식(10분 쉬고 다시).
+// ═══════════════════════════════════════════════════════════
+const _dw = { gen: 0, meta: null, uid: '', signedAt: 0, signing: null, offset: 0, offOk: false, failTs: [], pauseUntil: 0, tokenFailAt: 0,
+  pend: {}, timers: {}, stat: { d: 0, f: 0, msSum: 0, msMax: 0, r: {} } };
+function _dwWantMeta_(m){
+  return !!(m && m.r03 === 'fs' && m.cw03 === true && (m.cwAll === true || (Array.isArray(m.cwUsers) && m.cwUsers.length > 0)));
+}
+function _dwTargeted_(m, uid){
+  return !!(m && uid && (m.cwAll === true || (Array.isArray(m.cwUsers) && m.cwUsers.indexOf(uid) >= 0)));
+}
+// 이 기기(로그인 계정)가 직접 저장 대상인지 — 아직 Firebase 로그인 전이라 계정을 모르면 '그럴 수 있음'(로그인해서 확인).
+//   대상이 아닌 계정으로 확인되면 스캔 번호도 예전처럼 서버가 만들고(v43 과 같음), 50분 갱신도 하지 않음.
+function _dwMine_(){
+  const m = _dw.meta;
+  if(!_dwWantMeta_(m)) return false;
+  if(m.cwAll === true || !_dw.uid) return true;
+  return _dwTargeted_(m, _dw.uid);
+}
+function dwOnMeta_(m){
+  _dw.meta = m || null;
+  if(_dwMine_()) dwEnsureSignIn_(false);
+  else if(_dw.signedAt){ _dw.signedAt = 0; try{ window._dwSignOut && window._dwSignOut(); }catch(e){} }
+}
+// 서버에서 Firebase 토큰을 받아 로그인(50분마다 다시 — 서버가 계정 활성 여부를 매번 다시 확인)
+function dwEnsureSignIn_(force){
+  if(!GAS_READY || typeof window._dwSignIn !== 'function') return Promise.resolve(false);
+  if(_dw.signing) return _dw.signing;
+  if(!force && _dw.signedAt && Date.now() - _dw.signedAt < 50 * 60000) return Promise.resolve(true);
+  if(!force && _dw.tokenFailAt && Date.now() - _dw.tokenFailAt < 5 * 60000) return Promise.resolve(false); // 실패 뒤 5분은 다시 묻지 않음
+  const tok = (typeof authGetToken === 'function') ? authGetToken() : '';
+  if(!tok) return Promise.resolve(false);
+  const g = _dw.gen;
+  _dw.signing = (async () => {
+    try{
+      const r = await gasCall('fbToken', { token: tok });
+      if(g !== _dw.gen) return false; // 그사이 로그아웃됨
+      if(!r || !r.ok || !r.fbToken){ _dw.tokenFailAt = Date.now(); _dw.signedAt = 0; return false; }
+      const t0 = Date.now();
+      const s = await window._dwSignIn(r.fbToken);
+      const t1 = Date.now();
+      if(g !== _dw.gen){ try{ window._dwSignOut && window._dwSignOut(); }catch(e){} return false; }
+      _dw.uid = String(s.uid || r.fbUid || '');
+      _dw.offset = Math.round(s.serverMs - (t0 + t1) / 2); // 서버 시각 - 기기 시각(토큰 발급 시각 기준, 오차 약 1초)
+      _dw.offOk = isFinite(_dw.offset) && Math.abs(_dw.offset) < 60000;
+      _dw.signedAt = Date.now();
+      _dw.tokenFailAt = 0;
+      return true;
+    }catch(e){
+      console.warn('[dw] Firebase 로그인 실패 — 예전 방식으로 저장', e);
+      _dw.tokenFailAt = Date.now(); _dw.signedAt = 0; return false;
+    }finally{ _dw.signing = null; }
+  })();
+  return _dw.signing;
+}
+setInterval(() => { try{ if(_dwMine_() && _dw.signedAt && Date.now() - _dw.signedAt > 50 * 60000) dwEnsureSignIn_(true); }catch(e){} }, 60000);
+function dwNowMs_(){ return Math.round(Date.now() + (_dw.offset || 0)); }
+// 서버 batchNow_() 와 같은 모양: 'yyyy-MM-dd HH:mm:ss' (서버 스크립트 시간대 — 스위치 문서의 tz)
+function dwFmt_(ms, tz){
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms));
+  const g = (t) => { const p = parts.find(x => x.type === t); return p ? p.value : '00'; };
+  let hh = g('hour'); if(hh === '24') hh = '00';
+  return g('year') + '-' + g('month') + '-' + g('day') + ' ' + hh + ':' + g('minute') + ':' + g('second');
+}
+function dwUuid_(){
+  try{ if(self.crypto && crypto.randomUUID) return crypto.randomUUID().toLowerCase(); }catch(e){}
+  const b = new Uint8Array(16); try{ crypto.getRandomValues(b); }catch(e){ for(let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256); }
+  b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+}
+// 지금 이 스캔을 직접 저장할 수 있는지(아니면 예전 방식). 이유는 통계용.
+function dwReason_(batchId){
+  const m = _dw.meta;
+  if(!_dwWantMeta_(m)) return 'off';
+  if(!batchId || batchId === STANDALONE_BATCH_ID) return 'standalone';
+  if(typeof window._dwTx !== 'function') return 'nofs';
+  if(Date.now() < _dw.pauseUntil) return 'paused';
+  if(!_dw.signedAt || !_dw.uid || (typeof window._dwUid === 'function' && window._dwUid() !== _dw.uid)){ dwEnsureSignIn_(false); return 'nosign'; }
+  if(!_dwTargeted_(m, _dw.uid)) return 'notarget';
+  if(!_dw.offOk) return 'clock';
+  if(Date.now() - _dw.signedAt > 50 * 60000){
+    dwEnsureSignIn_(true); // 만료 전에 미리
+    if(Date.now() - _dw.signedAt > 60 * 60000) return 'nosign'; // 허용 문서(65분)가 끝났을 수 있음 — 새로 받을 때까지 예전 방식
+  }
+  return '';
+}
+function dwStat_(kind, ms, reason){
+  const s = _dw.stat;
+  if(kind === 'd'){ s.d++; s.msSum += ms; s.msMax = Math.max(s.msMax, ms); }
+  else { s.f++; if(reason) s.r[reason] = (s.r[reason] || 0) + 1; }
+}
+function dwNoteFail_(fb){
+  // 예상된 이유(스위치·문서 준비·번호 차이·크기)는 장애로 세지 않음 — 그 밖의 오류만 1분 안 3번이면 10분 쉼
+  if(['off','meta','nodoc','gen','size','docid','norow','cfg','aborted','failed-precondition'].indexOf(fb) >= 0) return; // 동시 저장 충돌도 장애 아님
+  if(fb === 'permission-denied' && Date.now() - (_dw.reSignAt || 0) > 5 * 60000){ _dw.reSignAt = Date.now(); dwEnsureSignIn_(true); } // 시계·허용 문서 다시 맞춤
+  const now = Date.now();
+  _dw.failTs = _dw.failTs.filter(t => now - t < 60000); _dw.failTs.push(now);
+  if(_dw.failTs.length >= 3){ _dw.pauseUntil = now + 10 * 60000; _dw.failTs = []; console.warn('[dw] 직접 저장 연속 실패 — 10분 동안 예전 방식'); }
+}
+// 저장 뒤 서버 알림 — 서버 캐시를 비워야 다른 기기·이 기기의 다음 조회가 새 스캔을 보므로 바로 보냄.
+//   한 배치에 알림이 이미 가는 중이면 그동안 들어온 인보이스를 모아 끝난 뒤 한 번 더(동시에 1개 + 대기 1개 — 스캔이 몰려도 요청이 쌓이지 않음).
+//   실패해도 데이터는 이미 저장됨(서버 1분 안전망이 같은 일을 다시 함).
+function dwNotify_(batchId, invoice){
+  const b = String(batchId || ''); if(!b) return;
+  const p = _dw.pend[b] || (_dw.pend[b] = { inv: {}, worker: '' });
+  if(invoice) p.inv[String(invoice)] = true;
+  p.worker = state.currentWorker || p.worker || '';
+  if(!_dw.timers[b]) dwFlushNotify_(b, 0);
+}
+function dwFlushNotify_(b, tries){
+  const p = _dw.pend[b]; if(!p){ _dw.timers[b] = null; return; }
+  delete _dw.pend[b];
+  _dw.timers[b] = true; // 보내는 중
+  const invs = Object.keys(p.inv);
+  const st = _dw.stat; const stats = { d: st.d, f: st.f, msSum: st.msSum, msMax: st.msMax, r: st.r };
+  _dw.stat = { d: 0, f: 0, msSum: 0, msMax: 0, r: {} };
+  gasCall('scanNotify', { batchId: b, invoices: invs, worker: p.worker, stats: stats }).then(r => {
+    if(r && r.ok){
+      if(Array.isArray(r.mirrorInv)) _bgInvMirror_(r.mirrorInv);
+      if(state && state.batchId === b) pollScanState(); // 서버 캐시가 비워진 뒤 최신 상태로
+    } else if((tries || 0) < 2){ // 실패 — 4초 뒤 한 번 더(통계는 다시 보내지 않음)
+      const q = _dw.pend[b] || (_dw.pend[b] = { inv: {}, worker: p.worker });
+      invs.forEach(i => { q.inv[i] = true; });
+      setTimeout(() => dwFlushNotify_(b, (tries || 0) + 1), 4000);
+      return;
+    }
+    _dw.timers[b] = null;
+    if(_dw.pend[b]) dwFlushNotify_(b, 0); // 그동안 쌓인 것(3번 실패한 것은 서버 1분 안전망이 처리)
+  }).catch(() => {
+    const q = _dw.pend[b] || (_dw.pend[b] = { inv: {}, worker: p.worker });
+    invs.forEach(i => { q.inv[i] = true; });
+    if((tries || 0) < 2) setTimeout(() => dwFlushNotify_(b, (tries || 0) + 1), 4000);
+    else _dw.timers[b] = null; // 3번 실패 — 남은 인보이스는 다음 알림에 함께(서버 1분 안전망도 있음)
+  });
+}
+// 직접 저장이 응답 없이 오래 걸리면(네트워크 불안정) 10초에서 끊고 예전 방식으로 — 나중에 그 저장이 실제로 들어가도
+//   서버·화면 모두 같은 스캔 번호면 다시 넣지 않으므로 두 번 저장되지 않음.
+// 같은 인보이스 문서에 대한 직접 저장은 이 기기 안에서 차례로(빠른 연속 스캔이 서로 충돌해 재시도가 쌓이지 않게)
+const _dwQ = {};
+function dwQueue_(key, fn){
+  const prev = _dwQ[key] || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  _dwQ[key] = tail;
+  tail.then(() => { if(_dwQ[key] === tail) delete _dwQ[key]; });
+  return run;
+}
+function dwWithTimeout_(pr, ms){
+  let t = null;
+  return Promise.race([pr, new Promise((_, rej) => { t = setTimeout(() => { const e = new Error('dw_timeout'); e.fb = 'timeout'; rej(e); }, ms); })])
+    .finally(() => { if(t) clearTimeout(t); });
+}
+// 03 스캔 1건 저장 — { ok, scanId, direct? } (예전 logScan 응답과 같은 모양)
+async function dwSaveScan_(payload){
+  const reason = dwReason_(payload.batchId);
+  let txP = null;
+  if(!reason){
+    const t0 = performance.now();
+    try{
+      const _docId = pkKey_(payload.batchId, payload.invoice || '', 3);
+      txP = dwQueue_(_docId, () => window._dwTx({
+        kind: 'add', batchId: payload.batchId, invoice: payload.invoice || '', uid: _dw.uid, scanId: payload.scanId,
+        docId: _docId, metaId: 's3b_' + pkClean_(payload.batchId),
+        nowMs: dwNowMs_, fmt: dwFmt_,
+        row12: [payload.batchId, payload.scanId, '', payload.worker || '', String(payload.barcode || ''), String(payload.sku || ''),
+          (typeof payload.slot === 'string' && /^[1-9]\d*$/.test(payload.slot)) ? Number(payload.slot) : (payload.slot || ''),
+          payload.customer || '', payload.invoice || '', payload.result || 'pass', 'active', Number(payload.qty) || 1],
+      }));
+      const r = await dwWithTimeout_(txP, 10000);
+      dwStat_('d', Math.round(performance.now() - t0));
+      _dw.failTs = [];
+      dwNotify_(payload.batchId, payload.invoice || '');
+      return { ok: true, scanId: payload.scanId, direct: true, dup: !!(r && r.dup) };
+    }catch(e){
+      const fb = (e && e.fb) || ((e && e.code) ? String(e.code).replace(/^firestore\//, '') : 'other');
+      dwStat_('f', 0, fb); dwNoteFail_(fb);
+      // 아래 예전 방식으로(같은 스캔 번호 — 저장이 사실은 됐어도 서버가 다시 넣지 않음)
+    }
+  } else if(reason !== 'off' && reason !== 'standalone'){ dwStat_('f', 0, reason); }
+  const res = await gasCallWithRetry('logScan', payload, 6);
+  if(res && res.ok) return res;
+  // 예전 방식도 실패 — 10초에 끊었던 직접 저장이 사실은 들어갔을 수 있음. 그 결과를 조금 더(최대 20초) 기다려 확인한 뒤에만 '저장 실패'로.
+  if(txP){
+    try{
+      await dwWithTimeout_(txP, 20000);
+      dwNotify_(payload.batchId, payload.invoice || '');
+      return { ok: true, scanId: payload.scanId, direct: true };
+    }catch(e){}
+  }
+  return res;
+}
+// 03 스캔 취소 — 직접 저장이 켜져 있으면 문서에서 바로, 아니면(또는 실패하면) 예전 undoScan
+async function dwUndoScan_(scan){
+  const b = (scan && scan._b) || state.batchId;
+  const reason = dwReason_(b);
+  if(!reason && scan && scan.scanId){
+    try{
+      await dwWithTimeout_(window._dwTx({ kind: 'undo', batchId: b, invoice: scan.invoice || '', uid: _dw.uid, scanId: scan.scanId,
+        docId: pkKey_(b, scan.invoice || '', 3), metaId: 's3b_' + pkClean_(b), nowMs: dwNowMs_, fmt: dwFmt_ }), 10000);
+      dwNotify_(b, scan.invoice || '');
+      return { ok: true, direct: true }; // 최신 상태 조회는 서버 알림 뒤(dwFlushNotify_)
+    }catch(e){ dwNoteFail_((e && e.fb) || 'other'); }
+  }
+  return gasCallWithRetry('undoScan', { scanId: scan.scanId }, 3);
+}
+
+// 스위치 문서 구독(직접 저장 켜짐·대상 확인용) — Firebase 모듈이 늦게 준비될 수 있어 준비될 때까지 1초마다 확인
+(function dwStartMeta_(){
+  let n = 0;
+  const t = setInterval(() => {
+    n++;
+    if(typeof window._subscribeStoreMeta === 'function'){
+      clearInterval(t);
+      try{ window._subscribeStoreMeta(m => { try{ dwOnMeta_(m); }catch(e){} }); }catch(e){ console.warn('[dw] 스위치 구독 실패 — 예전 방식', e); }
+    } else if(n > 60){ clearInterval(t); }
+  }, 1000);
+})();
 // ★ 2026-10-27 안정화 — POST에도 시간 제한(25초)을 둠. 예전엔 서버가 응답을 안 주면 영원히 기다릴 수 있었음
 //   (실행 기록에 369초짜리 Timed Out 실행이 확인됨). 시간이 지나면 끊고 호출부(재시도)가 같은 reqId로 다시 시도.
 async function gasCall(op, data){
@@ -8317,13 +8616,22 @@ function logScan(entry){
   //   "완료"로 표시된 상태라(빠른 반응을 위한 낙관적 갱신), 실제로 서버에
   //   저장이 안 됐는데 작업자가 모르고 넘어가면 그 스캔은 영영 유실됨.
   if(GAS_READY && state.batchId){
-    gasCallWithRetry('logScan', {
+    const _payload = {
       batchId: state.batchId, worker: entry.worker, barcode: entry.barcode,
       sku: entry.sku, slot: entry.slot, customer: entry.customer,
       invoice: entry.invoice, result: entry.status, qty: entry.qty || 1,
-    }, 6).then(res => {
+    };
+    // ★ v44 — 직접 저장이 켜져 있으면 스캔 번호를 화면이 만들고 Firestore 에 바로 저장(실패하면 같은 번호로 예전 logScan).
+    //   꺼져 있으면 예전과 똑같이 logScan(번호는 서버가 만듦).
+    let _p;
+    entry._b = state.batchId;
+    if(_dwMine_()){ _payload.scanId = dwUuid_(); entry.scanId = _payload.scanId; _p = dwSaveScan_(_payload); }
+    else _p = gasCallWithRetry('logScan', _payload, 6);
+    entry._save = _p;
+    _p.then(res => {
       if(res.ok){
         entry.scanId = res.scanId;
+        if(res.direct || entry._undone){ entry._dwDirect = !!res.direct; return; } // 저장 직후 취소가 눌렸으면 취소 뒤에 조회 // ★ v44 — 직접 저장: 최신 상태 조회는 서버 알림(캐시 비움)이 끝난 뒤(dwFlushNotify_)
         // ★ 2026-07-09: 저장 성공 직후 곧바로 한 번 더 동기화 (5초 폴링을 기다리지 않고
         //   이 기기 + 다른 기기들이 최대한 빨리 같은 진행률을 보게 함)
         pollScanState();
@@ -8723,8 +9031,21 @@ function renderFullLog(){
         if(qi && sku.sku === scan.sku){ qi.done = Math.max(0, qi.done - (scan.qty || 1)); break; }
       }
       state.scans.splice(idx, 1);
+      scan._undone = true;
       renderFullLog(); renderSlots(); renderRecentScans(); updateScanStats();
-      if(GAS_READY && scanId) gasCall('undoScan', { scanId }).then(() => pollScanState());
+      if(GAS_READY && scanId){
+        // ★ v44 — 저장이 끝난 뒤에 취소(저장 전에 취소가 먼저 가면 취소는 헛돌고 스캔이 남을 수 있음). 저장이 실패했으면 서버에는 없으므로 화면에서만 지움.
+        (async () => {
+          let r0 = { ok: true };
+          if(scan._save){ try{ r0 = await scan._save; }catch(e){ r0 = { ok: false }; } }
+          if(!r0 || !r0.ok) return;
+          const sid = r0.scanId || scanId;
+          let ru = null;
+          if(_dwMine_()) ru = await dwUndoScan_(Object.assign({}, scan, { scanId: sid }));
+          else ru = await gasCall('undoScan', { scanId: sid });
+          if(!(ru && ru.direct)) pollScanState();
+        })();
+      }
       toast('스캔 취소', 'success');
     };
   });
