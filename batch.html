@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v46-1204">
+<meta name="sk-build" content="v47-1204">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -7143,7 +7143,41 @@ function pickPagesOfC_(range){
 // ★ 2026-12-04 v46 — 전날 '종료'를 안 누르고 퇴근한 피킹은 다음날 그대로 이어짐(사장님 지시).
 //   Step 02 위에 '어제부터 이어지는 피킹' 안내를 계속 보여줌 → 작업자는 자기 이름만 고르고 이어서 피킹, 다 끝나면 End Picking 한 번.
 //   시간은 서버가 근무시간 기준으로 계산(전날 시작~17:30 + 오늘 08:30~종료, 점심 제외).
-var _pickInfoAt = 0; // var — 위쪽 코드(배치 스냅샷)에서도 안전하게 쓰도록
+var _pickInfoAt = 0;
+function pickFmtMinEn_(mins){ const t = Math.max(0, Math.round(Number(mins)||0)); const h = Math.floor(t/60), m = t%60; return h > 0 ? `${h}h ${m}m` : `${m}m`; } // var — 위쪽 코드(배치 스냅샷)에서도 안전하게 쓰도록
+// ★ v47(리뷰) — 이 기기에서 피킹 중인데 서버에선 그 세션이 이미 닫힌 경우(매니저 End at / 다른 기기 종료) → 이 기기도 '종료'로 정리.
+//   방금 시작한 직후의 늦은 응답 때문에 잘못 끄지 않게: 시작 90초 이후 + 2번 연속으로 서버 목록에 없을 때만.
+//   그리고 이 기기가 밤새 켜져 있던 '이어서' 세션이면 시계를 근무시간 누적으로 다시 맞춤.
+function pickRunningSync_(){
+  try{
+    if(!state.pickTimerRunning) { state._pickMissN = 0; return; }
+    const w = document.getElementById('pickWorkerSelect').value;
+    if(!w) return;
+    const info = (state.activePickerInfo || {})[w];
+    if(state.activePickers && state.activePickers[w]){
+      state._pickMissN = 0;
+      if(info && info.carried && typeof info.workMinutes === 'number'){
+        const want = (info.computedAtMs || _pickInfoAt || Date.now()) - info.workMinutes * 60000;
+        if(Math.abs((state.pickTimerStart || 0) - want) > 90000) state.pickTimerStart = want;
+      }
+      return;
+    }
+    if(pickEndPendingHas_(state.batchId, w)) return;
+    if(Date.now() - (state.pickTimerStart || Date.now()) < 90000) return;
+    state._pickMissN = (state._pickMissN || 0) + 1;
+    if(state._pickMissN < 2) return;
+    state._pickMissN = 0;
+    state.pickTimerRunning = false;
+    document.getElementById('btnPickStart').disabled = false;
+    document.getElementById('btnPickEnd').disabled = true;
+    document.getElementById('pickWorkerSelect').disabled = false;
+    document.getElementById('pickPageFrom').disabled = false;
+    document.getElementById('pickPageTo').disabled = false;
+    setPickBanner('done', w, '', 'Ended by a manager or another device');
+    toast(`ℹ ${w}'s picking was ended by a manager or on another device`, 'success');
+    try{ populateWorkerSelect(); }catch(eP){}
+  }catch(e){}
+}
 function renderPickCarryNote_(){
   const el = document.getElementById('pickCarryNote');
   if(!el) return;
@@ -7152,7 +7186,7 @@ function renderPickCarryNote_(){
   if(!list.length){ el.style.display = 'none'; el.innerHTML = ''; return; }
   const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   el.innerHTML = '<div style="font-weight:800; color:var(--amber); margin-bottom:4px;">↻ Continuing picking from a previous day (not ended before leaving)</div>' +
-    list.map(w => `<div>• <b>${esc(w)}</b> — Pages <b>${esc(info[w].pageRange || '-')}</b> · started ${esc(info[w].start)} · work time so far <b>${kpiFmtMin_(info[w].workMinutes)}</b></div>`).join('') +
+    list.map(w => `<div>• <b>${esc(w)}</b> — Pages <b>${esc(info[w].pageRange || '-')}</b> · started ${esc(info[w].start)} · work time so far <b>${pickFmtMinEn_(info[w].workMinutes)}</b></div>`).join('') +
     '<div style="color:var(--text-dim); font-size:12px; margin-top:4px;">Select your name and keep picking — do NOT start again. Press <b>End Picking</b> once, only when the pages are finished. Time counts work hours only (08:30–17:30, lunch excluded).</div>';
   el.style.display = 'block';
 }
@@ -7218,14 +7252,73 @@ function openPickLogModal_(){
   const esc = x => String(x == null ? '' : x).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
   let ov = document.getElementById('pickLogModal');
   if(!ov){ ov = document.createElement('div'); ov.id = 'pickLogModal'; ov.style.cssText = 'position:fixed; inset:0; z-index:9997; background:rgba(0,0,0,0.6); display:flex; align-items:flex-end; justify-content:center;'; ov.addEventListener('click', e => { if(e.target === ov) ov.style.display = 'none'; }); document.body.appendChild(ov); }
-  const rows = list.map(s => `<div class="pl-row">
+  // ★ v47 — 열린 세션(● Picking) 옆에 매니저용 '⏱ End at…'(실제 끝난 시각으로 종료). 이 기기에서 지금 진행 중인 작업자는 End Picking 버튼을 쓰게 함.
+  const rows = list.map((s, i) => `<div class="pl-row">
       <span class="pl-w">${esc(s.worker)}</span><span class="pl-p">${s.pageRange ? 'p.' + esc(s.pageRange) : 'p.-'}</span>
       <span class="pl-t">${esc(s.start||'')}→${esc(s.end||'…')}${(s.mins===''||s.mins==null)?'':' · '+esc(s.mins)+'m'}</span>
-      <span class="pl-s">${s.open?'<span style="color:var(--green);font-weight:800">● Picking</span>':s.forced?'<span style="color:var(--amber)">⚠ Force-closed</span>':'<span style="color:var(--purple);font-weight:800">✓ Done</span>'}</span></div>`).join('');
+      <span class="pl-s">${s.open?'<span style="color:var(--green);font-weight:800">● Picking</span>':s.forced?'<span style="color:var(--amber)">⚠ Force-closed</span>':'<span style="color:var(--purple);font-weight:800">✓ Done</span>'}${(s.open && !s.pending && s.startMs) ? ` <button type="button" class="pl-btn" style="margin-left:6px; border-color:var(--amber); color:var(--amber);" title="Manager only" onclick="pickEndAtOpen_(${i})">⏱ End at…</button>` : ''}</span></div>`).join('');
+  state._pickLogList = list;
   ov.innerHTML = `<div id="pickSessionListM" style="width:100%; max-width:640px; max-height:80vh; overflow:auto; background:var(--surface,#111827); border-top:2px solid var(--purple); border-radius:16px 16px 0 0; padding:16px;">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;"><b style="font-size:16px;">Picking log · ${esc(state.batchId||'')}</b>
     <button type="button" class="pl-btn" onclick="document.getElementById('pickLogModal').style.display='none'">✕ Close</button></div>${rows}</div>`;
   ov.style.display = 'flex';
+}
+// ★ 2026-12-04 v47 — 매니저 '종료 시각 지정'(사장님 지시: 시트를 손으로 고치지 않게).
+//   작업자가 피킹을 다 끝내고 End 를 안 누른 세션을, 실제로 끝난 시각으로 닫음 → 서버(v64)가 종료 시각·소요시간(근무시간 기준)·기록(누가 지정)을 함께 저장.
+//   다음날 이어서 할 피킹(아직 안 끝남)에는 쓰지 말 것 — 그건 작업자가 이어서 하고 End 를 누르면 됨.
+function pickEndAtFmtLocal_(ms){ const d = new Date(ms); const p = n => String(n).padStart(2,'0'); return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes()); }
+function pickEndAtOpen_(i){
+  const s = (state._pickLogList || [])[i];
+  if(!s || !s.open || !s.startMs){ toast('This session is no longer open — refresh', 'error'); return; }
+  if(state.pickTimerRunning && document.getElementById('pickWorkerSelect').value === s.worker){ toast(`${s.worker} is picking on THIS device — use the End Picking button`, 'error'); return; }
+  const esc = x => String(x == null ? '' : x).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+  let ov = document.getElementById('pickEndAtModal');
+  if(!ov){ ov = document.createElement('div'); ov.id = 'pickEndAtModal'; ov.style.cssText = 'position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,0.65); display:flex; align-items:center; justify-content:center; padding:16px;'; document.body.appendChild(ov); }
+  const nowMs = Date.now();
+  ov.innerHTML = `<div style="width:100%; max-width:460px; background:var(--surface,#111827); border:2px solid var(--amber); border-radius:16px; padding:18px;">
+    <div style="font-size:16px; font-weight:800; margin-bottom:8px;">⏱ Set end time — ${esc(s.worker)}</div>
+    <div style="font-size:13px; color:var(--text-dim); line-height:1.6; margin-bottom:12px;">Pages <b style="color:var(--text)">${esc(s.pageRange||'-')}</b> · started <b style="color:var(--text)">${esc(new Date(s.startMs).toLocaleString('en-US',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}))}</b><br>
+      Use only when the pages were <b>already finished</b> but End Picking was not pressed.<br>If the picking is not finished yet, close this — the worker continues and presses End.</div>
+    <label style="font-size:12px; color:var(--text-dim);">Actual finish time</label>
+    <input id="pickEndAtInput" type="datetime-local" step="60" min="${pickEndAtFmtLocal_(s.startMs + 60000)}" max="${pickEndAtFmtLocal_(nowMs)}" value="${pickEndAtFmtLocal_(nowMs)}" style="width:100%; margin:6px 0 14px; padding:10px; font-size:16px; border-radius:10px; border:1px solid var(--border); background:var(--surface3,#0b1220); color:var(--text);">
+    <div id="pickEndAtErr" style="display:none; color:var(--red); font-size:12.5px; margin-bottom:10px;"></div>
+    <div style="display:flex; gap:10px; justify-content:flex-end;">
+      <button type="button" class="btn btn-sm" id="pickEndAtCancel">Cancel</button>
+      <button type="button" class="btn btn-primary btn-sm" id="pickEndAtSave">Save end time</button></div></div>`;
+  ov.style.display = 'flex';
+  const err = m => { const e = document.getElementById('pickEndAtErr'); e.textContent = m; e.style.display = m ? 'block' : 'none'; };
+  document.getElementById('pickEndAtCancel').onclick = () => { ov.style.display = 'none'; };
+  document.getElementById('pickEndAtSave').onclick = async () => {
+    const v = document.getElementById('pickEndAtInput').value;
+    const ms = v ? new Date(v).getTime() : NaN; // datetime-local = 이 기기 시간대(창고 시간대와 같음)
+    if(!isFinite(ms)){ err('Enter the finish date and time.'); return; }
+    if(ms <= s.startMs){ err('Finish time must be after the start time.'); return; }
+    if(ms > Date.now() + 60000){ err('Finish time cannot be in the future.'); return; }
+    if(!confirm(`Save end time for ${s.worker} (pages ${s.pageRange||'-'})?\n\nFinish: ${v.replace('T',' ')}\nWork time is calculated automatically (work hours, lunch excluded).`)) return;
+    const btn = document.getElementById('pickEndAtSave'); btn.disabled = true; btn.textContent = 'Saving…';
+    let res = null;
+    for(let k = 0; k < 4; k++){
+      res = await gasCall('logPickTiming', { batchId: state.batchId, worker: s.worker, action: 'endAt', endAtMs: ms, startMs: s.startMs, token: authGetToken() });
+      if(!(res && !res.ok && res.error === 'server_busy')) break;
+      await new Promise(r => setTimeout(r, 1200 * (k + 1)));
+    }
+    btn.disabled = false; btn.textContent = 'Save end time';
+    if(res && res.ok){
+      ov.style.display = 'none';
+      const lm = document.getElementById('pickLogModal'); if(lm) lm.style.display = 'none';
+      toast(`✓ Saved · ${s.worker} ended ${String(res.end||'').slice(5,16)} · ${pickFmtMinEn_(res.durationMinutes)}`, 'success');
+      try{ delete state.activePickers[s.worker]; delete state.activePickerInfo[s.worker]; }catch(eD){}
+      pollActivePickers();
+      return;
+    }
+    const e = (res && res.error) || 'failed';
+    err(e === 'not_manager' ? 'Only a manager account can set the end time.'
+      : e === 'session expired' ? 'Your login expired — log in again, then retry.'
+      : e === 'session_changed' || e === 'no open pick timing found' ? 'This session was already ended or changed on another device. Close and refresh.'
+      : e === 'end_before_start' ? 'Finish time must be after the start time.'
+      : e === 'end_in_future' ? 'Finish time cannot be in the future.'
+      : 'Could not save (' + e + '). Try again.');
+  };
 }
 function renderPickSessions_(){
   const el = document.getElementById('pickSessionList');
@@ -7338,8 +7431,13 @@ function onPickWorkerChange(userInitiated){
     btnEnd.disabled = false;
     // ★ v46 — 서버가 준 열린 세션 정보로 표시. 전날 종료를 안 누르고 퇴근한 세션은 '이어서' 진행(시계는 근무시간 기준 누적).
     const info = (state.activePickerInfo || {})[w];
-    if (info && typeof info.workMinutes === 'number'){
-      state.pickTimerStart = (_pickInfoAt || Date.now()) - info.workMinutes * 60000;
+    state.pickSessionStartMs = (info && info.startMs) || 0; // ★ v47 — 이 기기에서 End 를 누를 때 같은 세션인지 확인용
+    if (info && info.carried && typeof info.workMinutes === 'number'){
+      // 이어서 하는 세션: 근무시간 누적으로 표시. 기준점이 90초 넘게 달라졌을 때만 다시 맞춤(폴링마다 시계가 튀지 않게)
+      const want = (info.computedAtMs || _pickInfoAt || Date.now()) - info.workMinutes * 60000;
+      if (!state.pickTimerStart || Math.abs(state.pickTimerStart - want) > 90000) state.pickTimerStart = want;
+    } else if (info && info.startMs){
+      state.pickTimerStart = info.startMs; // 오늘 시작: 시작 시각 기준(예전처럼 일정하게 흐름)
     } else {
       const m = String(since).match(/(\d{1,2}):(\d{2})$/);
       if (m){ const d = new Date(); d.setHours(parseInt(m[1],10), parseInt(m[2],10), 0, 0); state.pickTimerStart = d.getTime(); }
@@ -7503,6 +7601,12 @@ async function startPickTimer(worker, pageRange, force, allowRepick){
       return;
     }
     if(force) toast(`✓ Previous session force-ended — ${worker} started a new picking session`, 'success');
+    // ★ v47(리뷰) — 이 세션의 서버 시작 시각을 기억(End 때 같은 세션인지 서버가 확인) + 다른 배치에 열린 세션 안내
+    state.pickSessionStartMs = (res && res.startMs) || 0; state._pickMissN = 0;
+    if(res && Array.isArray(res.otherOpen) && res.otherOpen.length){
+      const o = res.otherOpen[0];
+      toast(`⚠ ${worker} still has an open picking in batch ${o.batchId} (pages ${o.pageRange || '-'}, since ${o.start}). If finished, ask a manager to set its end time (Picking log › End at…).`, 'error');
+    }
   } else {
     toast('Demo mode — nothing is saved, but the timer works', 'success');
   }
@@ -7550,11 +7654,12 @@ function pickEndPendingHas_(batchId, worker){ return pickEndPendingLoad_().some(
 async function sendPickEnd_(item){
   let last = '';
   for(let i = 0; i < 5; i++){
-    const res = await gasCall('logPickTiming', { batchId: item.batchId, worker: item.worker, action:'end', endedAtMs: item.endedAtMs });
+    const res = await gasCall('logPickTiming', { batchId: item.batchId, worker: item.worker, action:'end', endedAtMs: item.endedAtMs, startMs: item.startMs || 0 });
     if(res && res.ok) return res;
     last = (res && res.error) || '';
     // 서버에 열린 세션이 없음 = 이미 종료 저장됨(앞선 시도가 성공했거나 시작 기록이 없음) → 성공으로 취급
     if(last === 'no open pick timing found' || last === 'batch_deleted') return { ok:true, already:true };
+    if(last === 'session_changed') return { ok:true, already:true, changed:true }; // ★ v47 — 매니저가 이미 종료(End at)함 → 새 세션은 건드리지 않음
     await new Promise(r => setTimeout(r, 1200 * (i + 1) + Math.floor(Math.random() * 900)));
   }
   return { ok:false, error: last };
@@ -7596,7 +7701,7 @@ document.getElementById('btnPickEnd').onclick = async () => {
     //   그러면 다음 폴링이 서버의 '열린 세션'을 보고 화면을 다시 '피킹 중'으로 되돌렸음(= 튕김).
     //   이제: ①누른 즉시 이 기기에 '보낼 종료'를 저장(새로고침/꺼져도 유지) ②최대 5번 자동 재시도 ③그래도 안 되면 15초마다 계속 재전송
     //   ④서버엔 '누른 실제 시각'을 같이 보내 늦게 도착해도 시간이 정확 ⑤전송 전까지는 화면이 '피킹 중'으로 되돌아가지 않게 막음.
-    const _item = { batchId: state.batchId, worker, endedAtMs: Date.now() };
+    const _item = { batchId: state.batchId, worker, endedAtMs: Date.now(), startMs: state.pickSessionStartMs || 0 }; // ★ v47 — 같은 세션인지 서버가 확인
     pickEndPendingAdd_(_item);
     try{ delete state.activePickers[worker]; }catch(e){}
     updatePickWorkerDot();
@@ -7612,6 +7717,7 @@ document.getElementById('btnPickEnd').onclick = async () => {
     if(endRes && endRes.ok){
       pickEndPendingRemove_(_item);
       if(typeof endRes.durationMinutes === 'number') realMins = endRes.durationMinutes;
+      if(endRes.already){ toast(`ℹ ${worker}'s picking was already ended (by a manager or another device) — nothing changed`, 'success'); }
       _endSaved = true;
     } else {
       toast('Saving the end time… will retry automatically (you can keep working)', 'success');
@@ -8886,6 +8992,10 @@ async function renderKPI(){
       //   종료를 안 누른 세션: 오늘 시작이면 '진행중 · N분째'(합계에는 안 넣음), 지난 날짜에 시작했으면 '⚠ 종료 안 누름'으로 분명히 표시
       //   (예전엔 둘 다 '0분'으로 보여 일을 안 한 것처럼 보였음).
       let endCell = p.end, durCell = `${kpiFmtMin_(p.durationMinutes)}${forceNote}`, startCell = p.start;
+      if (!p.open && p.endDay){ // ★ v47 — 날짜를 넘겨 끝난 세션은 날짜도 표시(15:00 → 09:00 이 거꾸로 보이지 않게)
+        startCell = `<span style="color:var(--text-dim)">${p.startDay||''}</span> ${p.start}`;
+        endCell = `<span style="color:var(--text-dim)">${p.endDay}</span> ${p.end}`;
+      }
       if (p.open && p.openCarried) {
         startCell = `<span style="color:var(--text-dim)">${p.startDay||''}</span> ${p.start}`;
         endCell = '<span style="color:var(--amber); font-weight:800;">진행중 (이어서)</span>';
@@ -13542,6 +13652,7 @@ async function pollActivePickers(){
     if(!state.pickTimerRunning) populateWorkerSelect(); // 내가 지금 피킹 중이면 내 드롭다운은 안 건드림
     applyPickSessions_(res.sessions); // ★ v21 — 피킹 기록 표시 + 같은 페이지 재시작 막기
     renderPickCarryNote_(); // ★ v46
+    pickRunningSync_(); // ★ v47
   }catch(e){
     console.error('pollActivePickers failed:', e);
   }
