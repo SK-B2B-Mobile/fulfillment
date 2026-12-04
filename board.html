@@ -246,8 +246,8 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 .board{padding:26px 36px 200px 36px; height:calc(100vh - 108px); overflow-y:auto;}
 .zone-label{font-family:var(--mono); font-size:15px; color:var(--text-dim); letter-spacing:0.1em; margin:18px 0 12px; text-transform:uppercase;}
 .zone-label:first-child{margin-top:0;}
-.grid{display:grid; grid-template-columns:repeat(5, 1fr); gap:16px;}
-.grid.small{grid-template-columns:repeat(5, 1fr);}
+.grid{display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:16px;} /* ★ 2026-12-03 v10 — 카드 내용이 길어도 5칸 너비는 항상 같게(SKU/PCS 줄은 넘치면 자동으로 함께 줄임) */
+.grid.small{grid-template-columns:repeat(5, minmax(0, 1fr));}
 
 .card{background:var(--surface); border:2px solid var(--border); border-radius:16px; padding:18px 20px; min-height:190px; display:flex; flex-direction:column; transition:all 0.4s;}
 .card.waiting{opacity:0.55;}
@@ -463,7 +463,9 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 .pack-history-undo{cursor:pointer; text-decoration:underline; margin-left:8px;}
 
 /* ★ 2026-11-10 — SKU / PCS 두 줄 정렬(모든 카드 같은 모양, 줄바꿈 없음, 좁으면 JS가 함께 줄임) */
-.card-metarow.mr-grid{display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; column-gap:.35em; row-gap:1px; align-items:baseline; justify-content:stretch; white-space:nowrap; font-variant-numeric:tabular-nums; overflow:hidden;}
+/* ★ 2026-12-03 v10 — 가운데 칸을 minmax(0,1fr) → 1fr(숫자 너비보다 좁아지지 않음). 예전엔 화면 배율이 크면(예: 27인치 150%) 숫자가 칸을 넘쳐 '/'·뒤 숫자와 겹쳤고
+   줄 전체 너비는 그대로라 자동 줄임(fitMetaRows_)이 알아채지 못했음. 이제 넘치면 줄 너비가 커져 자동 줄임이 모든 카드를 함께 줄임 → 겹침 없음·'/' 간격 일정 */
+.card-metarow.mr-grid{display:grid; grid-template-columns:auto 1fr auto auto; column-gap:.35em; row-gap:1px; align-items:baseline; justify-content:stretch; white-space:nowrap; font-variant-numeric:tabular-nums; overflow:hidden;}
 .mr-grid .mr-l{font-size:.8em; letter-spacing:.05em; opacity:.8;} /* ★ 2026-11-11 v8 — SKU/PCS 글자 0.6em → 0.8em(현장 요청·비교 화면에서 선택). 좁은 화면은 fitMetaRows_ 가 줄 전체를 함께 줄임 */
 .mr-grid .mr-d{text-align:right;}
 .mr-grid .mr-s{opacity:.55;}
