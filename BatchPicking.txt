@@ -1,5 +1,12 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-04 v62(기준 v61) — KPI 소요시간 정확도: 같은 날 세션은 '종료−시작'(점심 12~13시 겹친 만큼만 뺌, 17:30 이후 잔업 포함).
+ *   날짜를 넘긴 세션은 예전 근무시간 규칙. KPI 는 시작·종료 시각으로 다시 계산(시트 원본 값은 그대로). 종료 안 누른 세션 표시 정보 추가.
+ * ★ 2026-12-03 v61(기준 v60) — B단계 '화면 직접 저장' 1단계(서버 준비, ScanStore v10·Code v59 와 짝). 스위치가 꺼져 있으면 동작은 v60 과 같음:
+ *   ① scanNotify — 화면이 Firestore 에 직접 저장한 뒤 보내는 알림: 배치 캐시·번호 비움, 바뀐 인보이스의 검수 반영 확인(다 차지 않았으면 바로 끝남),
+ *      영업 상세 사본은 logScan 과 같은 방식(mirrorInv). 잠금·시트 쓰기 없음, 여러 번 와도 결과 같음.
+ *   ② 시트 방식 logScan 도 화면이 만든 스캔 번호(UUID)를 받고, ScanLog 끝 500줄에 같은 번호가 있으면 다시 넣지 않음(원복 직후 중복 방지).
+ *   ③ 빈 배치 삭제 — 확인 '전'에 storeMeta/s3b_배치 에 삭제 표시를 먼저 쓰고, 삭제가 막히면 지움(직접 저장이 그 사이 끼어들지 못하게).
  * ★ 2026-12-01 v60(기준 v59) — 03 스캔으로 오더가 완료되는 순간의 '영업 상세조회 사본' 계산을 스캔 응답 뒤로(완료 버튼 v40 과 같은 방식).
  *   새 batch.html(v42)이 logScan 에 mirrorLater:1 을 보낼 때만. Jobs 검수 결과(PASS/ISSUES) 쓰기는 예전처럼 응답 '전'에 그대로(미루지 않음).
  *   사본은 '다시 만들 것' 표시 + 응답의 mirrorInv → 화면이 곧바로 syncInvoiceMirror 로 따로 갱신(실패 시 1분 주기 동기화가 채움).
@@ -821,6 +828,30 @@ function calcWorkMinutes_(startVal, endVal) {
   }
   return Math.round(total);
 }
+// ★ 2026-12-04 v62 — 피킹 세션 '실제 소요시간'(KPI 정확도 수정, 사장님 지적).
+//   예전엔 같은 날 세션도 근무시간(08:30~17:30)만 세서, 17:30 넘어 일한 시간(잔업)이 통째로 빠졌음.
+//   예: JUNGSUK CHO 16:57~18:46(실제 109분) → 33분으로 표시. Kevin Kim 16:26~19:25(179분) → 64분.
+//   새 규칙:
+//     · 시작과 종료가 같은 날 → 종료 − 시작(실제 시간). 단 12:00~13:00 점심과 겹친 만큼만 뺌.
+//     · 날짜를 넘긴 세션(종료를 안 누르고 다음날 닫힌 경우) → 예전 근무시간 규칙(calcWorkMinutes_) 그대로
+//       — 밤새 켜진 시간이 들어가지 않게.
+//   시트에 이미 적힌 값(F열)은 건드리지 않고, KPI 화면은 시작·종료 시각으로 다시 계산해서 보여줌.
+function pickSameDay_(a, b) {
+  const tz = batchTz_();
+  return fmtDate_(a, tz, 'yyyy-MM-dd') === fmtDate_(b, tz, 'yyyy-MM-dd');
+}
+function calcPickMinutes_(startVal, endVal) {
+  const start = (startVal instanceof Date) ? startVal : new Date(startVal);
+  const end = (endVal instanceof Date) ? endVal : new Date(endVal);
+  if (isNaN(start) || isNaN(end) || end <= start) return 0;
+  if (!pickSameDay_(start, end)) return calcWorkMinutes_(start, end);
+  const tz = batchTz_();
+  const minOf_ = d => { const hm = fmtDate_(d, tz, 'HH:mm').split(':'); return Number(hm[0]) * 60 + Number(hm[1]) + d.getSeconds() / 60; };
+  const s = minOf_(start), e = minOf_(end);
+  const lunch = Math.max(0, Math.min(e, 13 * 60) - Math.max(s, 12 * 60));
+  return Math.max(0, Math.round(e - s - lunch));
+}
+
 // ★ 2026-07-16 신규: 고객사(Invoice) 하나에 대해 등록된 이슈 한 건 = 한 행
 function issuelogSheet_() { return ensureBatchSheet_(ISSUELOG_SHEET, ['BatchId','IssueId','Timestamp','Worker','Barcode','SKU','Name','Invoice','Customer','Reason','Qty','Note','Status']); }
 
@@ -2586,6 +2617,35 @@ function logScan(data) {
   } catch (eMl) { /* 목록 실패 — '다시 만들 것' 표시는 이미 남아 1분 주기 동기화가 채움 */ }
   return r;
 }
+/* ★ v61 — 화면 직접 저장 뒤 알림. 입력 { batchId, invoices:[...], worker, stats? } / 출력 { ok, n, mirrorInv? }
+ *   스캔 저장은 이미 끝난 뒤라 실패해도 데이터 손실 없음(1분 시트 기록의 안전망이 같은 일을 다시 함). 여러 번 와도 결과가 같음. */
+function scanNotify(data) {
+  try {
+    data = data || {};
+    const b = String(data.batchId || '');
+    if (!b) return { ok: false, error: 'batchId required' };
+    if (data.stats && typeof ssDwStatAdd_ === 'function') { try { const st = data.stats; ssDwStatAdd_({ d: st.d, f: st.f, msSum: st.msSum, msMax: st.msMax, r: st.r, notify: 1 }); } catch (eS) { /* 무시 */ } }
+    if (isBatchDeleted_(b)) return { ok: true, skipped: 'batch_deleted' };
+    try { invalidateScanStateCache_(b); } catch (e1) { /* 무시 */ }
+    try { invalidateBatchAggregateCaches_(b); } catch (e2) { /* 무시 */ }
+    try { CacheService.getScriptCache().put('ss3Dirty_v1', '1', 21600); } catch (e3) { /* 무시 — 직접 저장이 켜져 있으면 시트 기록이 매분 조회 */ }
+    const seen = {};
+    const invs = (Array.isArray(data.invoices) ? data.invoices : []).map(x => String(x == null ? '' : x).trim()).filter(x => { if (!x || seen[x]) return false; seen[x] = 1; return true; }).slice(0, 20);
+    const _ml = [];
+    const _prevMl = __INSP_ML_;
+    __INSP_ML_ = _ml;
+    try {
+      invs.forEach(inv => { try { syncInspectionFromPicking_(b, inv, String(data.worker || '')); } catch (e4) { /* 무시 — 다음 알림·안전망에서 다시 */ } });
+    } finally { __INSP_ML_ = _prevMl; }
+    const out = { ok: true, n: invs.length };
+    try {
+      if (_ml.length) { const s2 = {}; out.mirrorInv = _ml.map(x => String(x || '').trim()).filter(x => { if (!x || s2[x]) return false; s2[x] = 1; return true; }).slice(0, 10); }
+    } catch (eM) { /* 무시 */ }
+    return out;
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
 function pingWorkerPresenceBatch(data) {
   let recs = null;
   if (data && data._tm) { recs = data._tm; try { delete data._tm; } catch (e) { /* 무시 */ } }
@@ -3979,8 +4039,17 @@ function logScan_tmCore_(data) {
   try {
     if (!data.batchId) return { ok: false, error: 'batchId required' };
     if (isBatchDeleted_(data.batchId)) return { ok: false, error: 'batch_deleted' }; // ★ 2026-10-19 — 삭제된 배치에는 기록 불가(고아 기록 방지)
-    const scanId = Utilities.getUuid();
+    const _cid = (typeof ssClientScanId_ === 'function') ? ssClientScanId_(data.scanId) : ''; // ★ v61 — 화면이 만든 번호
+    const scanId = _cid || Utilities.getUuid();
     const sl = scanlogSheet_();
+    if (_cid) { // ★ v61 — 같은 번호가 이미 있으면(원복 직전 직접 저장된 스캔이 시트로 옮겨진 경우 등) 다시 넣지 않음
+      const _l = sl.getLastRow();
+      if (_l >= 2) {
+        const _f = Math.max(2, _l - 499);
+        const _ids = sl.getRange(_f, 2, _l - _f + 1, 1).getValues();
+        for (let i = _ids.length - 1; i >= 0; i--) if (String(_ids[i][0]).toLowerCase() === _cid) return { ok: true, scanId: _cid, dup: true };
+      }
+    }
     // ★ 2026-08-05 긴급 수정 — appendRow로 그냥 쓰면 순수 숫자 바코드(0으로
     //   시작하는 경우가 흔함)가 구글시트에 의해 자동으로 숫자로 변환되어 앞자리
     //   0이 사라짐(BatchItems엔 이미 적용돼 있던 텍스트 고정이 여기 빠져있었음).
@@ -4721,6 +4790,7 @@ function _deleteBatchIfEmptyCore_(data) {
   lock.waitLock(15000);
   const _slGate = (typeof ssSheetWriteGate_ === 'function' ? ssSheetWriteGate_(1500) : { ok: true, release: function () {} }); // ★ v56(11-20) — ScanLog·PackScanLog 줄을 붙이거나 지우거나 옮기므로 시트 동기화 게이트도 쥠(ScanStore v9g — 동기화가 문서 잠금 대신 이 게이트만 쥠)
   if (!_slGate.ok) { lock.releaseLock(); return { ok: false, error: 'server_busy', detail: 'scanlog_sync_busy' }; }
+  let _metaMarked = false, _deletedOk = false; // ★ v61
   try {
     const batchId = data.batchId;
     if (!batchId) return { ok: false, error: 'batchId required' };
@@ -4735,6 +4805,11 @@ function _deleteBatchIfEmptyCore_(data) {
       { name: 'PickTiming', sh: picktimeSheetSafe_() },
     ];
     // ★ v26 — Step 03 Firestore 방식: 아직 시트에 안 옮겨진 스캔도 "작업 흔적"으로 봄
+    // ★ v61 — 화면 직접 저장이 확인~삭제 사이에 끼어들지 못하게 삭제 표시를 '먼저' 씀(삭제가 막히면 finally 에서 지움)
+    if (typeof ss3MetaSetDeleted_ === 'function' && typeof ss3OnFor_ === 'function' && ss3OnFor_(batchId)) {
+      try { ss3MetaSetDeleted_(batchId, true); _metaMarked = true; }
+      catch (eMk) { return { ok: false, error: 'server_busy', detail: 'delete_mark_failed' }; }
+    }
     if (typeof ss3AnyRows_ === 'function' && ss3AnyRows_(batchId)) {
       return { ok: false, blocked: true, error: 'ScanLog에 이미 기록이 있어 삭제할 수 없습니다(실제 작업 흔적). "완료 처리"를 사용해주세요.' };
     }
@@ -4782,10 +4857,12 @@ function _deleteBatchIfEmptyCore_(data) {
     try { CacheService.getScriptCache().remove('openBatches_v1_meta'); } catch (eC) {}
     bumpVersionKeepRowIdx_();
     Logger.log('✅ deleteBatchIfEmpty: ' + batchId + ' 완전 삭제됨 (행 ' + totalRemoved + '개 제거)');
+    _deletedOk = true;
     return { ok: true, deleted: true, rowsRemoved: totalRemoved };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   } finally {
+    if (_metaMarked && !_deletedOk) { try { ss3MetaSetDeleted_(data.batchId, false); } catch (eUm) { Logger.log('삭제 표시 지우기 실패(그 배치는 화면 직접 저장 대신 서버 저장으로 동작 — 정확성 영향 없음): ' + String(eUm)); } }
     try { _slGate.release(); } catch (eG) { /* 무시 */ }
     lock.releaseLock();
   }
@@ -4936,13 +5013,13 @@ function logPickTimingCore_(data) {
             // ★ 2026-08-18 수정 — 근무시간 기준 계산으로 교체(위 force-close와 동일 함수).
             //   평소(당일 종료) 케이스는 근무시간 안에서 끝나므로 예전 계산과 결과가 같음.
             let endTs = batchNow_();
-            let mins = calcWorkMinutes_(rows[i][3], endTs);
+            let mins = calcPickMinutes_(rows[i][3], endTs); // ★ v62 — 같은 날이면 실제 시간(잔업 포함)
             // ★ 2026-10-28 — 서버가 바빠 종료 요청이 재시도로 늦게 도착해도 '작업자가 End 를 누른 실제 시각'으로 기록(endedAtMs, 최근 36시간 이내·미래 아님만 인정)
             const _em = Number(data.endedAtMs);
             if (_em && isFinite(_em) && _em <= Date.now() + 5000 && _em >= Date.now() - 36 * 3600 * 1000) {
               try {
                 const _ts2 = fmtDate_(new Date(_em), batchTz_(), 'yyyy-MM-dd HH:mm:ss');
-                const _m2 = calcWorkMinutes_(rows[i][3], _ts2);
+                const _m2 = calcPickMinutes_(rows[i][3], _ts2);
                 if (typeof _m2 === 'number' && _m2 >= 0) { endTs = _ts2; mins = _m2; }
               } catch (eEm) { /* 실패하면 서버 현재 시각 사용 */ }
             }
@@ -5064,7 +5141,7 @@ function getBatchKPI(batchId) {
     // ★ 2026-08-19 신규(긴급) — Scan Log 탭 열 때마다(그리고 자동 새로고침 때마다)
     //   부르는 무거운 함수(ScanLog/PickTiming/IssueLog 조합 계산)라 6초 캐시로 완화.
     const _cache = CacheService.getScriptCache();
-    const _cacheKey = 'batchKPI_v1_' + batchId;
+    const _cacheKey = 'batchKPI_v2_' + batchId; // ★ v62 — 소요시간 계산 바뀜(예전 캐시 안 씀)
     const _cached = _cacheGetChunked_(_cache, _cacheKey); // ★ 2026-09-25 신규 — 95000자 가드 버그 일괄 수정(청크 캐시)
     if (_cached) return JSON.parse(_cached);
 
@@ -5117,7 +5194,15 @@ function getBatchKPI(batchId) {
           pageRange: fixPageRange_(r[2]),
           start: !isNaN(startMs) ? fmtDate_(startTs, batchTz_(), 'HH:mm') : '-',
           end: !isNaN(endMs) ? fmtDate_(endTs, batchTz_(), 'HH:mm') : '진행중',
-          durationMinutes: Number(r[5]) || 0,
+          // ★ v62 — 시작·종료 시각이 있으면 실제 시간으로 다시 계산(시트 F열은 예전 규칙 값이라 쓰지 않음).
+          //   강제종료 세션은 서버가 근무시간 기준으로 적은 값 그대로(밤새 켜진 시간 제외).
+          durationMinutes: (!isNaN(startMs) && !isNaN(endMs) && String(r[6] || '').indexOf('force-closed') < 0)
+            ? calcPickMinutes_(startTs, endTs) : (Number(r[5]) || 0),
+          // ★ v62 — 종료를 아직 안 누른 세션: 오늘 시작이면 지금까지 경과(분), 예전 날짜면 '종료 안 누름' 표시용
+          open: isNaN(endMs) && !isNaN(startMs),
+          openMinutes: (isNaN(endMs) && !isNaN(startMs) && pickSameDay_(startTs, new Date())) ? calcPickMinutes_(startTs, new Date()) : 0,
+          openStale: (isNaN(endMs) && !isNaN(startMs) && !pickSameDay_(startTs, new Date())),
+          startDay: !isNaN(startMs) ? fmtDate_(startTs, batchTz_(), 'MM-dd') : '',
           note: String(r[6] || ''), // ★ 2026-08-18 신규 — 강제종료(전날 미종료) 등 감사용 메모
           totalSku: 0, totalQty: 0,
           _startMs: startMs,
