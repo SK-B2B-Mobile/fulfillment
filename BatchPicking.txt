@@ -1,5 +1,9 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-04 v63(기준 v62) — 퇴근 때 '종료'를 안 눌러도 피킹이 다음날 그대로 이어짐(사장님 지시).
+ *   예전: 열린 세션이 4시간 지나면 '피킹 중' 목록에서 빠져서, 다음날 아침 화면이 시작 전 상태로 보였고 → 다시 시작하면 '강제종료 후 새로 시작'으로 끊겼음.
+ *   이제: 7일 안에 시작한 열린 세션은 계속 '피킹 중'(날짜를 넘긴 것은 '이어서'). 시간은 근무시간 기준(전날 시작~17:30 + 다음날 08:30~종료, 점심 제외).
+ *   마지막에 End 를 한 번만 누르면 됨. 다른 사람이 그 페이지를 시작하지 못하게 막는 것도 같은 7일 기준. 시트 원본 값은 그대로.
  * ★ 2026-12-04 v62(기준 v61) — KPI 소요시간 정확도: 같은 날 세션은 '종료−시작'(점심 12~13시 겹친 만큼만 뺌, 17:30 이후 잔업 포함).
  *   날짜를 넘긴 세션은 예전 근무시간 규칙. KPI 는 시작·종료 시각으로 다시 계산(시트 원본 값은 그대로). 종료 안 누른 세션 표시 정보 추가.
  * ★ 2026-12-03 v61(기준 v60) — B단계 '화면 직접 저장' 1단계(서버 준비, ScanStore v10·Code v59 와 짝). 스위치가 꺼져 있으면 동작은 v60 과 같음:
@@ -839,6 +843,16 @@ function calcWorkMinutes_(startVal, endVal) {
 function pickSameDay_(a, b) {
   const tz = batchTz_();
   return fmtDate_(a, tz, 'yyyy-MM-dd') === fmtDate_(b, tz, 'yyyy-MM-dd');
+}
+// ★ v63 — 열린(종료 안 누른) 세션을 '계속 진행 중'으로 보는 기간. 이보다 오래된 것은 실수로 남은 기록으로 보고 예전처럼 강제종료 안내.
+var PICK_CARRY_MS_ = 7 * 24 * 60 * 60 * 1000;
+function pickOpenAlive_(startTs, nowMs) {
+  return (Object.prototype.toString.call(startTs) === '[object Date]' && !isNaN(startTs)) && ((nowMs || Date.now()) - startTs.getTime() < PICK_CARRY_MS_);
+}
+// 시작 표시: 오늘 시작이면 'HH:mm', 지난 날짜면 'MM-dd HH:mm'
+function pickStartLabel_(startTs) {
+  if (!(Object.prototype.toString.call(startTs) === '[object Date]' && !isNaN(startTs))) return '';
+  return pickSameDay_(startTs, new Date()) ? fmtDate_(startTs, batchTz_(), 'HH:mm') : fmtDate_(startTs, batchTz_(), 'MM-dd HH:mm');
 }
 function calcPickMinutes_(startVal, endVal) {
   const start = (startVal instanceof Date) ? startVal : new Date(startVal);
@@ -4982,8 +4996,8 @@ function logPickTimingCore_(data) {
             }
             if (!_ended && _who !== String(data.worker)) {
               const _st = rows0[i][3];
-              const _fresh = !(Object.prototype.toString.call(_st) === '[object Date]' && !isNaN(_st)) || (Date.now() - _st.getTime() < STALE_MS0);
-              if (_fresh) return { ok: false, error: 'pages_in_progress', conflict: { worker: _who, pageRange: fixPageRange_(rows0[i][2]), start: pickHHmm_(_st) } };
+              const _fresh = !(Object.prototype.toString.call(_st) === '[object Date]' && !isNaN(_st)) || pickOpenAlive_(_st); // ★ v63 — 4시간 → 7일(다음날 이어서 하는 중인 페이지도 보호)
+              if (_fresh) return { ok: false, error: 'pages_in_progress', conflict: { worker: _who, pageRange: fixPageRange_(rows0[i][2]), start: pickStartLabel_(_st) || pickHHmm_(_st) } };
             }
           }
         }
@@ -5079,6 +5093,7 @@ function getActivePickers(batchId) {
     //   시간순 append라 순서대로 훑으면 마지막에 남는 게 최신).
     //   batch.html에서 "전날 담당페이지 이어서 시작할까요?" 확인창에 씀.
     const lastPageRange = {};
+    const activeInfo = {}; // ★ v63 — 작업자별 열린 세션 정보 { start:'MM-dd HH:mm'|'HH:mm', carried, pageRange, workMinutes }
     const sessions = []; // ★ v27 — 이 배치의 피킹 기록 전부(화면 '피킹 기록' 목록 + 같은 페이지 재시작 막기)
     if (last >= 2) {
       sh.getRange(2, 1, last - 1, 7).getValues().forEach(r => {
@@ -5086,7 +5101,7 @@ function getActivePickers(batchId) {
         try {
           const _hasEnd = (r[4] !== '' && r[4] !== null && r[4] !== undefined);
           sessions.push({
-            worker: String(r[1] || ''), pageRange: fixPageRange_(r[2]), start: pickHHmm_(r[3]), end: _hasEnd ? pickHHmm_(r[4]) : '',
+            worker: String(r[1] || ''), pageRange: fixPageRange_(r[2]), start: (!_hasEnd && pickStartLabel_(r[3])) || pickHHmm_(r[3]), end: _hasEnd ? pickHHmm_(r[4]) : '',
             mins: (r[5] === '' || r[5] === null || r[5] === undefined) ? '' : Number(r[5]),
             open: !_hasEnd, forced: String(r[6] || '').indexOf('force-closed') >= 0,
           });
@@ -5097,9 +5112,11 @@ function getActivePickers(batchId) {
         const hasStart = (Object.prototype.toString.call(startTs) === '[object Date]' && !isNaN(startTs));
         const hasEnd = (endTs !== '' && endTs !== null && endTs !== undefined);
         if (hasStart && !hasEnd) {
-          const age = nowMs - startTs.getTime();
-          if (age < STALE_MS) {
-            active[worker] = fmtDate_(startTs, batchTz_(), 'HH:mm');
+          // ★ v63 — 4시간 → 7일. 전날 종료를 안 누르고 퇴근한 세션도 다음날 계속 '피킹 중'(이어서)으로 보임.
+          if (pickOpenAlive_(startTs, nowMs)) {
+            active[worker] = pickStartLabel_(startTs);
+            activeInfo[worker] = { start: active[worker], startMs: startTs.getTime(), carried: !pickSameDay_(startTs, new Date()),
+              pageRange: pageRange, workMinutes: calcPickMinutes_(startTs, new Date()) };
           }
         }
         if (worker && pageRange) {
@@ -5107,7 +5124,7 @@ function getActivePickers(batchId) {
         }
       });
     }
-    const _result = { ok: true, active: active, lastPageRange: lastPageRange, sessions: sessions };
+    const _result = { ok: true, active: active, activeInfo: activeInfo, lastPageRange: lastPageRange, sessions: sessions };
     try {
       const _payload = JSON.stringify(Object.assign({ _v: _apVer }, _result));
       // ★ v28 — 60초(피킹 시작·종료 때 버전이 바뀌므로 바로 새로 읽음). 단, 4시간 지난 세션을 '활성'에서 빼는 시간 판정은 최대 60초 늦을 수 있음(무해)
@@ -5200,8 +5217,10 @@ function getBatchKPI(batchId) {
             ? calcPickMinutes_(startTs, endTs) : (Number(r[5]) || 0),
           // ★ v62 — 종료를 아직 안 누른 세션: 오늘 시작이면 지금까지 경과(분), 예전 날짜면 '종료 안 누름' 표시용
           open: isNaN(endMs) && !isNaN(startMs),
-          openMinutes: (isNaN(endMs) && !isNaN(startMs) && pickSameDay_(startTs, new Date())) ? calcPickMinutes_(startTs, new Date()) : 0,
-          openStale: (isNaN(endMs) && !isNaN(startMs) && !pickSameDay_(startTs, new Date())),
+          // ★ v63 — 날짜를 넘겨 이어지는 세션도 '진행중'(근무시간 기준 경과). 7일 넘게 열린 것만 '종료 안 누름'.
+          openMinutes: (isNaN(endMs) && !isNaN(startMs) && pickOpenAlive_(startTs)) ? calcPickMinutes_(startTs, new Date()) : 0,
+          openCarried: (isNaN(endMs) && !isNaN(startMs) && pickOpenAlive_(startTs) && !pickSameDay_(startTs, new Date())),
+          openStale: (isNaN(endMs) && !isNaN(startMs) && !pickOpenAlive_(startTs)),
           startDay: !isNaN(startMs) ? fmtDate_(startTs, batchTz_(), 'MM-dd') : '',
           note: String(r[6] || ''), // ★ 2026-08-18 신규 — 강제종료(전날 미종료) 등 감사용 메모
           totalSku: 0, totalQty: 0,
