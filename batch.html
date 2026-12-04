@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v44-1203">
+<meta name="sk-build" content="v45-1204">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -8846,7 +8846,19 @@ async function renderKPI(){
       const forceNote = String(p.note||'').indexOf('force-closed') >= 0
         ? ` <span title="${String(p.note||'').replace(/"/g,'&quot;')}" style="display:inline-block; margin-left:4px; padding:1px 6px; border-radius:5px; background:rgba(245,158,11,0.15); border:1px solid rgba(245,158,11,0.5); color:var(--amber); font-size:9.5px; font-weight:800; cursor:help;">⚠ 강제복구</span>`
         : '';
-      return `<tr><td>${p.worker}</td><td style="color:var(--text-dim)">${pr||'-'}</td><td style="font-weight:700">${cnt?cnt+'장':'-'}</td><td>${p.start}</td><td>${p.end}</td><td>${p.durationMinutes}분${forceNote}</td><td>${p.totalSku}</td><td>${p.totalQty.toLocaleString()}</td></tr>`; })()).join('')
+      // ★ 2026-12-04 v45 — 소요시간 표시 정확도(사장님 지적). 서버 v62 가 같은 날 세션은 실제 시간(잔업 포함)으로 다시 계산해 보냄.
+      //   종료를 안 누른 세션: 오늘 시작이면 '진행중 · N분째'(합계에는 안 넣음), 지난 날짜에 시작했으면 '⚠ 종료 안 누름'으로 분명히 표시
+      //   (예전엔 둘 다 '0분'으로 보여 일을 안 한 것처럼 보였음).
+      let endCell = p.end, durCell = `${kpiFmtMin_(p.durationMinutes)}${forceNote}`, startCell = p.start;
+      if (p.open && p.openStale) {
+        startCell = `<span style="color:var(--text-dim)">${p.startDay||''}</span> ${p.start}`;
+        endCell = '<span style="color:var(--amber); font-weight:800;">⚠ 종료 안 누름</span>';
+        durCell = '<span style="color:var(--text-dim)" title="종료 버튼을 누르지 않아 계산할 수 없습니다. 다음 피킹 시작 때 자동으로 닫힙니다.">-</span>';
+      } else if (p.open) {
+        endCell = '<span style="color:var(--amber); font-weight:800;">진행중</span>';
+        durCell = `<span style="color:var(--amber)">${kpiFmtMin_(p.openMinutes||0)}째</span>`;
+      }
+      return `<tr><td>${p.worker}</td><td style="color:var(--text-dim)">${pr||'-'}</td><td style="font-weight:700">${cnt?cnt+'장':'-'}</td><td>${startCell}</td><td>${endCell}</td><td>${durCell}</td><td>${p.totalSku}</td><td>${p.totalQty.toLocaleString()}</td></tr>`; })()).join('')
     || '<tr><td colspan="8" style="color:var(--text-dim)">피킹 기록 없음</td></tr>';
 
   // ② 작업자별 Pass / 이슈(EXP·NF·Damaged·OOS) 건수·수량
@@ -8872,7 +8884,8 @@ async function renderKPI(){
   //   나뉠 수 있어서, 매니저가 일일이 더할 필요 없게 작업자당 한 줄로 합산.
   const workerTotals = {};
   (res.pickSessions||[]).forEach(p => {
-    if (!workerTotals[p.worker]) workerTotals[p.worker] = { minutes: 0, sessions: 0, forceCount: 0 };
+    if (!workerTotals[p.worker]) workerTotals[p.worker] = { minutes: 0, sessions: 0, forceCount: 0, openCount: 0 };
+    if (p.open) { workerTotals[p.worker].sessions += 1; workerTotals[p.worker].openCount += 1; return; } // ★ v45 — 끝나지 않은 세션은 합계에 넣지 않음(표시만)
     workerTotals[p.worker].minutes += Number(p.durationMinutes) || 0;
     workerTotals[p.worker].sessions += 1;
     if (p.note && p.note.indexOf('force-closed') >= 0) workerTotals[p.worker].forceCount += 1;
@@ -8880,12 +8893,12 @@ async function renderKPI(){
   const totalsRows = Object.entries(workerTotals)
     .sort((a,b) => b[1].minutes - a[1].minutes)
     .map(([worker, t]) => {
-      const h = Math.floor(t.minutes/60), m = t.minutes%60;
-      const hm = h > 0 ? `${h}시간 ${m}분` : `${m}분`;
+      const hm = (t.openCount && !t.minutes) ? '<span style="color:var(--amber)">종료 전</span>' : kpiFmtMin_(t.minutes);
+      const openTag = t.openCount > 0 ? ` <span style="color:var(--amber); font-size:10.5px; font-weight:700;">(종료 안 된 세션 ${t.openCount}개 제외)</span>` : '';
       const forceTag = t.forceCount > 0
         ? ` <span style="color:var(--amber); font-size:10.5px; font-weight:700;">(⚠ 강제복구 ${t.forceCount}건 포함)</span>`
         : '';
-      return `<tr><td style="font-weight:800">${worker}</td><td style="font-weight:800; color:var(--text)">${hm}${forceTag}</td><td style="color:var(--text-dim)">${t.sessions}개</td></tr>`;
+      return `<tr><td style="font-weight:800">${worker}</td><td style="font-weight:800; color:var(--text)">${hm}${forceTag}${openTag}</td><td style="color:var(--text-dim)">${t.sessions}개</td></tr>`;
     }).join('')
     || '<tr><td colspan="3" style="color:var(--text-dim)">기록 없음</td></tr>';
 
@@ -8927,6 +8940,8 @@ async function renderKPI(){
     <div style="margin-top:10px; color:var(--text-dim); font-size:11px;">④ 총 처리: Pass ${res.totals.pass.toLocaleString()} · 이슈 ${res.totals.issueCount}건 (${reasonSummary})</div>
   `;
 }
+// ★ v45 — 분을 '1시간 49분' 형식으로(표 ①·② 같은 형식)
+function kpiFmtMin_(mins){ const t = Math.max(0, Math.round(Number(mins)||0)); const h = Math.floor(t/60), m = t%60; return h > 0 ? `${h}시간 ${m}분` : `${m}분`; }
 document.getElementById('btnRefreshKPI').onclick = renderKPI;
 document.getElementById('btnSyncBatch').onclick = async () => {
   const btn = document.getElementById('btnSyncBatch');
