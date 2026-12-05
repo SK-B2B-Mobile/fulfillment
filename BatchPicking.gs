@@ -1,5 +1,9 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-04 v65(기준 v64) — 같은 배치·같은 페이지 중복 피킹 차단 강화(사장님 지시).
+ *   ① '다시 피킹'(repick)은 매니저 승인 필수: 매니저 계정으로 로그인한 기기이거나, 매니저 ID·비밀번호 확인 시에만 허용(예전: 작업자가 확인창 OK 만 눌러도 통과).
+ *   ② 페이지 없이 시작 불가(서버에서도 막음 — 빈 페이지는 중복 검사가 안 되므로).
+ *   ③ 1분 미만으로 시작·종료된 기록(실수로 누른 것)은 '피킹 끝난 페이지'로 치지 않음 — 기록은 그대로 남음.
  * ★ 2026-12-04 v64(기준 v63) — 매니저 '종료 시각 지정'(End at…): 작업자가 다 끝내고 End 를 깜빡한 세션을 화면에서 실제 끝난 시각으로 닫음.
  *   시트를 손으로 고치지 않아도 종료 시각·소요시간(F열)·기록(G열: 누가·언제 지정했는지)이 함께 정확히 적힘. 로그인 세션 필수.
  *   안전장치: 그 배치·작업자의 '열린' 세션만, 화면이 본 시작 시각과 같은 세션만, 시작 이후~지금(+2분) 사이 시각만 허용.
@@ -865,6 +869,27 @@ function pickEndAtAllowed_(sess) {
     }
     return true;
   } catch (e) { return false; }
+}
+// ★ v65 — 다시 피킹(같은 페이지) 승인: ① 이 요청의 로그인 세션이 매니저이거나 ② 매니저 ID·비밀번호가 맞을 때만. 승인한 매니저 ID 를 돌려줌(없으면 '').
+function pickRepickApprover_(data) {
+  try {
+    const sess = (typeof validateSession_ === 'function' && data.token) ? validateSession_(data.token) : null;
+    if (sess && pickEndAtAllowed_(sess)) return String(sess.id);
+    const mid = String(data.mgrId || '').trim(), mpw = String(data.mgrPw || '');
+    if (!mid || !mpw || typeof usersSheet_ !== 'function') return '';
+    if (!pickEndAtAllowed_({ id: mid })) return '';
+    const us = usersSheet_(); const ul = us.getLastRow();
+    const rows = ul >= 2 ? us.getRange(2, 1, ul - 1, 5).getValues() : [];
+    const r = rows.find(x => String(x[0] || '').trim() === mid);
+    if (!r || String(r[3] || '') !== mpw) return '';
+    return mid;
+  } catch (e) { return ''; }
+}
+// ★ v65 — 실수로 바로 누른 기록(시작~종료 1분 미만)인지
+function pickTooShort_(startTs, endTs) {
+  const a = (Object.prototype.toString.call(startTs) === '[object Date]') ? startTs.getTime() : new Date(startTs).getTime();
+  const b = (Object.prototype.toString.call(endTs) === '[object Date]') ? endTs.getTime() : new Date(endTs).getTime();
+  return isFinite(a) && isFinite(b) && (b - a) < 60 * 1000;
 }
 // ★ v63 — 열린(종료 안 누른) 세션을 '계속 진행 중'으로 보는 기간. 이보다 오래된 것은 실수로 남은 기록으로 보고 예전처럼 강제종료 안내.
 var PICK_CARRY_MS_ = 7 * 24 * 60 * 60 * 1000;
@@ -4970,6 +4995,10 @@ function logPickTimingCore_(data) {
     const sh = picktimeSheetSafe_();
 
     if (data.action === 'start') {
+      // ★ v65 — 페이지 없이 시작 불가(빈 페이지는 중복 검사가 안 됨) + '다시 피킹'은 매니저 승인 필수
+      if (!pickPagesOf_(data.pageRange)) return { ok: false, error: 'pages_required' };
+      const _repickBy = data.allowRepick ? pickRepickApprover_(data) : '';
+      if (data.allowRepick && !_repickBy) return { ok: false, error: 'repick_needs_manager' };
       // ★ 2026-07-22 신규: 두 기기에서 거의 동시에 같은 작업자로 "피킹 시작"을
       //   누르는 경합 상황을 서버단에서 완전히 차단 — 이미 종료 안 된(진행중인)
       //   세션이 있으면 새로 시작하지 못하게 막음. LockService로 감싸져 있어
@@ -5006,7 +5035,7 @@ function logPickTimingCore_(data) {
         // ★ 2026-10-29 v27 — 이미 피킹이 끝난 페이지(누가 했든) 또는 다른 작업자가 지금 피킹 중인 페이지는 다시 시작하지 못하게(서버 최종 확인).
         //   관리자가 확인하고 다시 피킹해야 하는 경우만 allowRepick=true 로 통과(기록에 표시). 강제종료된 기록은 '끝난 페이지'로 보지 않음.
         const _req = pickPagesOf_(data.pageRange);
-        if (_req && !data.allowRepick) {
+        if (_req && !_repickBy) {
           const STALE_MS0 = 4 * 60 * 60 * 1000;
           for (let i = 0; i < rows0.length; i++) {
             if (String(rows0[i][0]) !== String(data.batchId)) continue;
@@ -5015,7 +5044,7 @@ function logPickTimingCore_(data) {
             const _ended = (rows0[i][4] !== '' && rows0[i][4] !== null && rows0[i][4] !== undefined);
             const _forced = String(rows0[i][6] || '').indexOf('force-closed') >= 0;
             const _who = String(rows0[i][1] || '');
-            if (_ended && !_forced) {
+            if (_ended && !_forced && !pickTooShort_(rows0[i][3], rows0[i][4])) { // ★ v65 — 1분 미만 실수 기록은 '끝난 페이지' 아님
               return { ok: false, error: 'pages_already_picked', conflict: { worker: _who, pageRange: fixPageRange_(rows0[i][2]), end: pickHHmm_(rows0[i][4]) } };
             }
             if (!_ended && _who !== String(data.worker)) {
@@ -5044,7 +5073,7 @@ function logPickTimingCore_(data) {
         });
       } catch (eOO) { /* 안내용일 뿐 */ }
       const _startNowMs = Date.now();
-      sh.appendRow([data.batchId, data.worker, data.pageRange || '', batchNow_(), '', '', data.allowRepick ? '↻ repick (manager approved)' : '']);
+      sh.appendRow([data.batchId, data.worker, data.pageRange || '', batchNow_(), '', '', _repickBy ? '↻ repick approved by ' + _repickBy : '']);
       // ★ 2026-08-06 신규 — 작업자가 "▶ 피킹 시작"을 누른 이 순간이 실제 피킹 시작.
       //   스캔은 분류 단계일 뿐이라 스캔 유무로 판단하면 안 됨(매니저 확인 사항).
       //   배치에 속한 모든 오더를 한꺼번에 Started로 만들어, 메인 대시보드·영업
@@ -5176,6 +5205,7 @@ function getActivePickers(batchId) {
             mins: (r[5] === '' || r[5] === null || r[5] === undefined) ? '' : Number(r[5]),
             open: !_hasEnd, forced: String(r[6] || '').indexOf('force-closed') >= 0,
             startMs: (Object.prototype.toString.call(r[3]) === '[object Date]' && !isNaN(r[3])) ? r[3].getTime() : 0, // ★ v64 — 종료 시각 지정 때 같은 세션인지 확인용
+            short: _hasEnd && pickTooShort_(r[3], r[4]), // ★ v65 — 1분 미만 실수 기록(끝난 페이지로 안 침)
           });
         } catch (eS) { /* 한 줄 실패해도 나머지는 표시 */ }
         const worker = r[1];
