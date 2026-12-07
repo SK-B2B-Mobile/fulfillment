@@ -501,7 +501,8 @@ body > .topbar{flex:0 0 auto;}
 }
 </style>
 <script>
-/* ★ 2026-12-07 v11 — TV·모니터 자동 맞춤(사장님 지시: 75인치 TV 에서 아래 줄이 잘리고 스크롤바도 안 보임).
+/* ★ 2026-12-07 v12 — ① 빈 줄 접기(마지막으로 쓴 슬롯 줄까지만) ② 공간이 남으면 화면을 채울 때까지 확대(최대 1.8배). 기준: v11.
+ * ★ 2026-12-07 v11 — TV·모니터 자동 맞춤(사장님 지시: 75인치 TV 에서 아래 줄이 잘리고 스크롤바도 안 보임).
  *   원인(v10c): 4K TV(폭 3840)에서 화면을 1.5배 확대했는데, 높이를 '100vh'(화면 높이)로 잡은 부분까지 1.5배가 돼
  *   보드가 화면보다 길어지고 스크롤바가 화면 밖으로 밀려 안 보였음.
  *   이제:
@@ -518,6 +519,15 @@ body > .topbar{flex:0 0 auto;}
     root.style.setProperty('--vw1', (w / z / 100) + 'px');
     root.style.setProperty('--vh1', (h / z / 100) + 'px');
     root.style.setProperty('--app-h', (h / z) + 'px');
+  }
+  // 보드 안 실제 내용 높이(보드가 화면보다 클 때도 내용만) + 위 막대
+  function contentH(){
+    try{
+      var b = document.getElementById('board'), t = document.querySelector('.topbar');
+      var last = b && b.lastElementChild; if(!last) return 0;
+      var cs = getComputedStyle(b);
+      return t.offsetHeight + (last.offsetTop - b.offsetTop) + last.offsetHeight + (parseFloat(cs.paddingBottom) || 0);
+    }catch(e){ return 0; }
   }
   function refitRows(){ try{ var b = document.getElementById('board'); if(b && window.fitMetaRows_) window.fitMetaRows_(b.querySelectorAll('.card-metarow.mr-grid'), 12); }catch(e){} }
   var last = { z: 0, scroll: null };
@@ -538,6 +548,18 @@ body > .topbar{flex:0 0 auto;}
         apply(z); refitRows();
       }
       need = top.offsetHeight + board.scrollHeight; avail = h / z;
+      // ★ v12 — 공간이 남으면(슬롯이 적음) 화면을 채울 때까지 키움(최대 1.8배). 키웠더니 넘치면 바로 전 크기로.
+      if(need <= avail + 2 && z >= zw - 0.001){
+        var zMax = zw * 1.8;
+        var fits = function(zz){ apply(zz); refitRows(); return contentH() <= h / zz + 2; };
+        var hi = Math.min(zMax, z * (avail / Math.max(1, contentH())) * 0.985);
+        if(hi > z * 1.01){
+          if(fits(hi)) z = hi;
+          else { var lo = z; for(var g = 0; g < 6; g++){ var mid = (lo + hi) / 2; if(fits(mid)) lo = mid; else hi = mid; } z = lo; }
+          apply(z); refitRows();
+        }
+        need = top.offsetHeight + board.scrollHeight; avail = h / z;
+      }
       var scroll = need > avail + 2;
       if(scroll){
         // 줄여도 한 화면에 안 들어가면(슬롯 아주 많음·작은 노트북) — 억지로 작게 하지 않고 원래 크기 + 스크롤(읽기 쉬운 쪽)
@@ -2696,6 +2718,7 @@ function renderBoard(slots, fromPoll){
   if(fromPoll){ try{ _issAfterPoll(); }catch(eIss){ console.warn('issue overlay sync skipped:', eIss); } } // ★ 2026-11-05 신규 — 이슈 즉시반영 정리·미리받기
   if(!slots || slots.length === 0){
     board.innerHTML = `<div class="empty-state"><h2>오늘의 배치를 기다리는 중...</h2><p>슬롯이 배정되면 여기 자동으로 표시됩니다</p></div>`;
+    try { if(window.__boardFit) window.__boardFit(); } catch(eBF0){} // ★ v12 — 빈 화면도 배율 다시 맞춤
     return;
   }
   const large = slots.filter(s => s.slotNum <= 15).sort((a,b) => a.slotNum - b.slotNum);
@@ -2704,7 +2727,9 @@ function renderBoard(slots, fromPoll){
   let html = '';
   if(large.length){
     html += `<div class="zone-label">대량 오더 구역 · SLOT 01-15</div><div class="grid">`;
-    for(let n=1; n<=15; n++){
+    // ★ v12 — 빈 줄 접기: 마지막으로 쓴 슬롯이 있는 줄(5칸 단위)까지만 그림 → 남는 공간만큼 카드가 커짐(같은 줄 빈 칸은 '비어있음' 유지)
+    const _lEnd = Math.min(15, Math.ceil(Math.max(...large.map(x => Number(x.slotNum) || 1)) / 5) * 5);
+    for(let n=1; n<=_lEnd; n++){
       const s = large.find(x => x.slotNum === n);
       html += cardHtml(s);
     }
@@ -2712,7 +2737,8 @@ function renderBoard(slots, fromPoll){
   }
   if(small.length){
     html += `<div class="zone-label">소량 오더 구역 · SLOT 16-30</div><div class="grid small">`;
-    for(let n=16; n<=30; n++){
+    const _sEnd = Math.min(30, 15 + Math.ceil((Math.max(...small.map(x => Number(x.slotNum) || 16)) - 15) / 5) * 5);
+    for(let n=16; n<=_sEnd; n++){
       const s = small.find(x => x.slotNum === n);
       html += cardHtml(s);
     }
