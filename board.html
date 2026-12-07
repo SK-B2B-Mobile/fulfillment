@@ -178,7 +178,7 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 .tb-switch-wrap{position:relative;}
 .tb-switch-btn{font-family:var(--sans); font-size:14.5px; font-weight:700; color:#F5F8FF; background:var(--surface2); border:1.5px solid #46527A; border-radius:10px; padding:11px 22px; cursor:pointer; box-shadow:0 1px 4px rgba(0,0,0,0.35), inset 0 0 0 1px rgba(255,255,255,0.03);}
 .tb-switch-btn:hover{background:var(--border2); color:var(--text); border-color:var(--amber);}
-.tb-switch-dd{display:none; position:absolute; top:calc(100% + 8px); left:0; z-index:200; background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:8px; min-width:340px; box-shadow:0 10px 30px rgba(0,0,0,0.5); max-height:calc(100vh - 160px); overflow-y:auto;}
+.tb-switch-dd{display:none; position:absolute; top:calc(100% + 8px); left:0; z-index:200; background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:8px; min-width:340px; box-shadow:0 10px 30px rgba(0,0,0,0.5); max-height:calc(calc(var(--vh1, 1vh) * 100) - 160px); overflow-y:auto;}
 .tb-switch-dd.open{display:block;}
 .tb-switch-row{display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 8px; border-radius:8px; cursor:pointer;}
 .tb-switch-row:hover{background:var(--surface2);}
@@ -227,7 +227,7 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 .unfulfilled-banner:hover{background:rgba(239,68,68,0.22);}
 .unfulfilled-modal-overlay{display:none; position:fixed; inset:0; background:rgba(0,0,0,0.7); z-index:9000; align-items:center; justify-content:center;}
 .unfulfilled-modal-overlay.show{display:flex;}
-.unfulfilled-modal{background:var(--surface); border:1px solid #FF4D6D; border-radius:14px; width:min(720px, 92vw); max-height:80vh; display:flex; flex-direction:column; overflow:hidden;}
+.unfulfilled-modal{background:var(--surface); border:1px solid #FF4D6D; border-radius:14px; width:min(720px, calc(var(--vw1, 1vw) * 92)); max-height:calc(var(--vh1, 1vh) * 80); display:flex; flex-direction:column; overflow:hidden;}
 .unfulfilled-modal-head{padding:18px 22px; border-bottom:1px solid var(--border2); display:flex; align-items:center; justify-content:space-between;}
 .unfulfilled-modal-head h3{margin:0; color:#FF4D6D; font-size:16px;}
 .unfulfilled-modal-head button{background:none; border:none; color:var(--text-dim); font-size:20px; cursor:pointer; line-height:1;}
@@ -243,7 +243,19 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
    30개를 넘어 "추가 배정 구역"(31번 이상)이 생기면, 스크롤을 끝까지 내려도
    그 마지막 줄의 "패킹존 이동" 체크박스가 화면 맨 아래 가장자리에 거의 딱
    붙어버려서(여유 공간 없음) 터치가 잘 안 먹는 문제가 있었음. */
-.board{padding:26px 36px 200px 36px; height:calc(100vh - 108px); overflow-y:auto;}
+.board{padding:26px 36px 200px 36px; height:calc(calc(var(--vh1, 1vh) * 100) - 108px); overflow-y:auto;}
+/* ★ v11 — 화면 높이에 맞춰 위 막대 아래를 보드가 꽉 채움(배율이 바뀌어도 화면 밖으로 안 나감). 한 화면에 다 들어가면 아래 여백 작게. */
+body{display:flex; flex-direction:column; height:var(--app-h, 100vh);}
+body > .topbar{flex:0 0 auto;}
+.board{flex:1 1 auto; min-height:0; height:auto !important;}
+.board.fit{padding:16px 28px 16px 28px;}
+.board.fit .grid{gap:12px;}
+.board.fit .zone-label{margin:12px 0 8px;}
+/* 넘칠 때(스크롤): TV 에서도 잘 보이는 굵은 스크롤바 */
+.board{scrollbar-width:auto; scrollbar-color:#7C8CFF rgba(255,255,255,0.06);}
+.board::-webkit-scrollbar{width:16px;}
+.board::-webkit-scrollbar-track{background:rgba(255,255,255,0.06); border-radius:8px;}
+.board::-webkit-scrollbar-thumb{background:#7C8CFF; border-radius:8px; border:3px solid rgba(0,0,0,0.25);}
 .zone-label{font-family:var(--mono); font-size:15px; color:var(--text-dim); letter-spacing:0.1em; margin:18px 0 12px; text-transform:uppercase;}
 .zone-label:first-child{margin-top:0;}
 .grid{display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:16px;} /* ★ 2026-12-03 v10 — 카드 내용이 길어도 5칸 너비는 항상 같게(SKU/PCS 줄은 넘치면 자동으로 함께 줄임) */
@@ -346,7 +358,7 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 .card.done.taken.verified .card-pack-check .label{color:#FFFFFF !important;}
 .card-empty{display:flex; align-items:center; justify-content:center; height:100%; font-family:var(--mono); font-size:20px; color:var(--text-dim); opacity:0.4;}
 
-.empty-state{display:flex; flex-direction:column; align-items:center; justify-content:center; height:70vh; gap:16px;}
+.empty-state{display:flex; flex-direction:column; align-items:center; justify-content:center; height:calc(var(--vh1, 1vh) * 70); gap:16px;}
 .empty-state h2{font-size:28px; color:var(--text-dim);}
 .empty-state p{font-family:var(--mono); font-size:16px; color:var(--text-dim); opacity:0.6;}
 
@@ -358,7 +370,7 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 
 .issue-modal-overlay{display:none; position:fixed; inset:0; background:rgba(0,0,0,0.72); z-index:100; align-items:center; justify-content:center;}
 .issue-modal-overlay.open{display:flex;}
-.issue-modal{background:var(--surface); border:2px solid var(--border); border-radius:18px; width:min(920px, 94vw); max-height:86vh; display:flex; flex-direction:column; overflow:hidden;}
+.issue-modal{background:var(--surface); border:2px solid var(--border); border-radius:18px; width:min(920px, calc(var(--vw1, 1vw) * 94)); max-height:calc(var(--vh1, 1vh) * 86); display:flex; flex-direction:column; overflow:hidden;}
 .issue-modal-head{display:flex; justify-content:space-between; align-items:center; padding:22px 26px; border-bottom:2px solid var(--border);}
 .issue-modal-head h3{font-size:24px; font-weight:800;}
 .issue-modal-close{background:var(--surface2); border:1px solid var(--border); color:var(--text-dim); width:38px; height:38px; border-radius:10px; font-size:16px; cursor:pointer;}
@@ -414,7 +426,7 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 /* ═══════════════ ★ 2026-08-24 신규 — 패킹 검증 모달(오출고 방지) ═══════════════ */
 .pack-modal-overlay{display:none; position:fixed; inset:0; background:rgba(0,0,0,0.78); z-index:200; align-items:center; justify-content:center;}
 .pack-modal-overlay.open{display:flex;}
-.pack-modal{background:var(--surface); border:2px solid #8B5CF6; border-radius:18px; width:min(880px, 94vw); max-height:92vh; display:flex; flex-direction:column; overflow:hidden;}
+.pack-modal{background:var(--surface); border:2px solid #8B5CF6; border-radius:18px; width:min(880px, calc(var(--vw1, 1vw) * 94)); max-height:calc(var(--vh1, 1vh) * 92); display:flex; flex-direction:column; overflow:hidden;}
 .pack-modal-head{padding:20px 26px; border-bottom:2px solid var(--border); display:flex; justify-content:space-between; align-items:center;}
 .pack-modal-head h3{font-size:22px; font-weight:800;}
 .pack-modal-head .sub{font-family:var(--mono); font-size:13px; color:var(--text-dim); margin-top:4px;}
@@ -478,35 +490,82 @@ html,body{background:var(--bg); color:var(--text); font-family:var(--sans); -web
 .tb-title, .tb-sub, .tb-switch-btn, .tb-stat-value, .tb-clock{white-space:nowrap;}
 .tb-right{margin-left:auto;}
 @media (max-width:1599px){ /* 폭이 좁을 때만 크기·간격을 화면 폭에 맞춰 줄임(넓은 화면은 예전 크기 그대로) */
-  .topbar{padding:22px clamp(16px,2.6vw,40px);}
-  .tb-left{gap:clamp(12px,1.3vw,20px);}
-  .tb-titlerow{gap:clamp(10px,1.3vw,20px);}
-  .tb-switch-btn{font-size:clamp(12.5px,0.95vw,14.5px); padding:clamp(8px,0.7vw,11px) clamp(12px,1.3vw,22px);}
-  .tb-right{gap:clamp(16px,2.2vw,36px);}
-  .tb-stat-value{font-size:clamp(26px,2.1vw,34px);}
-  .tb-progress-outer{width:clamp(150px,14.5vw,280px); margin-left:auto;}
-  .tb-clock{font-size:clamp(22px,1.9vw,30px); min-width:0;}
+  .topbar{padding:22px clamp(16px,calc(var(--vw1, 1vw) * 2.6),40px);}
+  .tb-left{gap:clamp(12px,calc(var(--vw1, 1vw) * 1.3),20px);}
+  .tb-titlerow{gap:clamp(10px,calc(var(--vw1, 1vw) * 1.3),20px);}
+  .tb-switch-btn{font-size:clamp(12.5px,calc(var(--vw1, 1vw) * 0.95),14.5px); padding:clamp(8px,calc(var(--vw1, 1vw) * 0.7),11px) clamp(12px,calc(var(--vw1, 1vw) * 1.3),22px);}
+  .tb-right{gap:clamp(16px,calc(var(--vw1, 1vw) * 2.2),36px);}
+  .tb-stat-value{font-size:clamp(26px,calc(var(--vw1, 1vw) * 2.1),34px);}
+  .tb-progress-outer{width:clamp(150px,calc(var(--vw1, 1vw) * 14.5),280px); margin-left:auto;}
+  .tb-clock{font-size:clamp(22px,calc(var(--vw1, 1vw) * 1.9),30px); min-width:0;}
 }
 </style>
 <script>
-/* ★ 2026-12-03 v10c — 어떤 모니터든 자동 맞춤(사장님 지시). 화면 전체를 브라우저 확대·축소처럼 비율로 맞춤:
- *   폭 1280~2560px(대부분의 PC·TV·배율 125~150% 모니터): 예전 그대로(1.0) — 이 범위는 글자 자동 줄임(v10·v10b)이 맞춰 줌.
- *   2560px 넘는 큰 화면(4K TV 등): 2560px 화면과 같은 모양으로 확대(글자가 너무 작아지지 않게).
- *   1280px 보다 좁은 화면: 1280px 화면과 같은 모양으로 축소(카드 숫자·고객사 이름이 잘리지 않게).
- *   데이터·동작은 그대로, 모양만. 창 크기·배율을 바꾸면 바로 다시 맞춤. */
+/* ★ 2026-12-07 v11 — TV·모니터 자동 맞춤(사장님 지시: 75인치 TV 에서 아래 줄이 잘리고 스크롤바도 안 보임).
+ *   원인(v10c): 4K TV(폭 3840)에서 화면을 1.5배 확대했는데, 높이를 '100vh'(화면 높이)로 잡은 부분까지 1.5배가 돼
+ *   보드가 화면보다 길어지고 스크롤바가 화면 밖으로 밀려 안 보였음.
+ *   이제:
+ *   ① 폭 기준 배율(1280~2560 은 1배, 더 크면 확대, 더 작으면 축소)을 정한 뒤, 높이·폭 단위(vh/vw)를 배율에 맞춰 다시 계산.
+ *   ② 슬롯이 많아 세로로 넘치면 화면 전체를 알맞게 줄여 '한 화면에 전부' 보이게(최소 60%까지 — 그보다 작으면 읽기 어려움).
+ *   ③ 그래도 넘치면(슬롯 아주 많을 때·작은 노트북) 원래 크기로 두고 굵은 스크롤바 + 자동 스크롤(천천히 아래로 → 잠깐 멈춤 → 위로). 사람이 만지면 30초 동안 멈춤.
+ *   데이터·동작은 그대로, 모양만. 창 크기·배율이 바뀌거나 슬롯이 바뀌면 바로 다시 맞춤. */
 (function(){
-  function fit(){
-    try{
-      var w = window.innerWidth || document.documentElement.clientWidth || 1920;
-      var z = 1;
-      if(w > 2560) z = Math.min(w / 2560, 2.5);
-      else if(w < 1280) z = Math.max(w / 1280, 0.5);
-      z = Math.round(z * 1000) / 1000;
-      document.documentElement.style.zoom = (z === 1 ? '' : String(z));
-    }catch(e){}
+  var root = document.documentElement;
+  function widthZoom(w){ if(w > 2560) return Math.min(w / 2560, 2.5); if(w < 1280) return Math.max(w / 1280, 0.5); return 1; }
+  function apply(z){
+    var w = window.innerWidth || root.clientWidth || 1920, h = window.innerHeight || root.clientHeight || 1080;
+    root.style.zoom = (Math.abs(z - 1) < 0.001 ? '' : String(z));
+    root.style.setProperty('--vw1', (w / z / 100) + 'px');
+    root.style.setProperty('--vh1', (h / z / 100) + 'px');
+    root.style.setProperty('--app-h', (h / z) + 'px');
   }
-  fit();
-  window.addEventListener('resize', fit);
+  function refitRows(){ try{ var b = document.getElementById('board'); if(b && window.fitMetaRows_) window.fitMetaRows_(b.querySelectorAll('.card-metarow.mr-grid'), 12); }catch(e){} }
+  var last = { z: 0, scroll: null };
+  window.__boardFit = function(){
+    try{
+      var w = window.innerWidth || 1920, h = window.innerHeight || 1080;
+      var zw = widthZoom(w), zmin = Math.max(0.5, zw * 0.6);
+      var board = document.getElementById('board'), top = document.querySelector('.topbar');
+      apply(zw);
+      if(!board || !top){ return; }
+      board.classList.add('fit'); board.classList.remove('scrolling');
+      refitRows();
+      var z = zw, need = 0, avail = 0;
+      for(var k = 0; k < 3; k++){
+        need = top.offsetHeight + board.scrollHeight; avail = h / z;
+        if(need <= avail + 2 || z <= zmin + 0.001) break;
+        z = Math.max(zmin, z * (avail / need) * 0.995);
+        apply(z); refitRows();
+      }
+      need = top.offsetHeight + board.scrollHeight; avail = h / z;
+      var scroll = need > avail + 2;
+      if(scroll){
+        // 줄여도 한 화면에 안 들어가면(슬롯 아주 많음·작은 노트북) — 억지로 작게 하지 않고 원래 크기 + 스크롤(읽기 쉬운 쪽)
+        z = zw; apply(z); board.classList.remove('fit'); board.classList.add('scrolling'); refitRows();
+      }
+      last.z = z; last.scroll = scroll;
+      root.classList.toggle('board-scroll', scroll);
+    }catch(e){}
+  };
+  apply(widthZoom(window.innerWidth || 1920));
+  var t = null;
+  window.addEventListener('resize', function(){ clearTimeout(t); t = setTimeout(function(){ window.__boardFit(); }, 120); });
+  // ③ 자동 스크롤(넘칠 때만) — 사람이 마우스·터치·휠을 쓰면 30초 쉼
+  var touchedAt = 0, phase = 'top', phaseAt = Date.now();
+  ['wheel','touchstart','mousedown','keydown'].forEach(function(ev){ window.addEventListener(ev, function(){ touchedAt = Date.now(); }, { passive: true }); });
+  setInterval(function(){
+    try{
+      var b = document.getElementById('board');
+      if(!b || !last.scroll){ phase = 'top'; phaseAt = Date.now(); return; }
+      if(Date.now() - touchedAt < 30000){ phaseAt = Date.now(); return; }
+      var max = b.scrollHeight - b.clientHeight;
+      if(max <= 2) return;
+      var now = Date.now();
+      if(phase === 'top'){ if(now - phaseAt > 10000){ phase = 'down'; phaseAt = now; } return; }
+      if(phase === 'down'){ b.scrollTop = Math.min(max, b.scrollTop + 2); if(b.scrollTop >= max - 1){ phase = 'bottom'; phaseAt = now; } return; }
+      if(phase === 'bottom'){ if(now - phaseAt > 8000){ b.scrollTo({ top: 0, behavior: 'smooth' }); phase = 'top'; phaseAt = now; } return; }
+    }catch(e){}
+  }, 50);
 })();
 </script>
 </head>
@@ -1258,7 +1317,7 @@ function showSyncFailToast(customerName){
   if(!el){
     el = document.createElement('div');
     el.id = id;
-    el.style.cssText = 'position:fixed; bottom:24px; left:50%; transform:translateX(-50%); z-index:9999; background:#7a0000; color:#fff; padding:14px 22px; border-radius:10px; font-size:14px; font-weight:700; box-shadow:0 6px 24px rgba(0,0,0,0.5); border:1px solid #ff4d4d; max-width:80vw; text-align:center;';
+    el.style.cssText = 'position:fixed; bottom:24px; left:50%; transform:translateX(-50%); z-index:9999; background:#7a0000; color:#fff; padding:14px 22px; border-radius:10px; font-size:14px; font-weight:700; box-shadow:0 6px 24px rgba(0,0,0,0.5); border:1px solid #ff4d4d; max-width:calc(var(--vw1, 1vw) * 80); text-align:center;';
     document.body.appendChild(el);
   }
   el.textContent = `⚠️ "${customerName}" 패킹존 이동 표시가 서버에 저장되지 않았습니다 — 다시 눌러주세요`;
@@ -2586,6 +2645,7 @@ function cleanCust_(s){
   return c || t.trim();
 }
 /* ★ 2026-11-10 — SKU / PCS 두 줄(숫자 오른쪽 맞춤, "/" 세로 정렬). 화면이 좁아 한 줄에 안 들어가면 모든 카드를 같은 크기로 함께 줄임(줄바꿈 없음). */
+window.fitMetaRows_ = fitMetaRows_; // ★ v11 — 화면 맞춤(머리 쪽 스크립트)에서 씀
 function fitMetaRows_(rows, minPx){
   rows = Array.prototype.slice.call(rows || []);
   if(!rows.length) return;
@@ -2673,6 +2733,7 @@ function renderBoard(slots, fromPoll){
 
   board.innerHTML = html;
   try { fitMetaRows_(board.querySelectorAll('.card-metarow.mr-grid'), 12); } catch(eFit){} // ★ 2026-11-10 — 좁은 화면이면 함께 줄여 한 줄 유지
+  try { if(window.__boardFit) window.__boardFit(); } catch(eBF){} // ★ v11 — 슬롯 수·내용이 바뀌면 화면 맞춤 다시
 
   // 완료 상태 기록 갱신 (다음 폴링에서 flash 판단용)
   const next = {};
