@@ -503,7 +503,8 @@ body > .topbar{flex:0 0 auto;}
 }
 </style>
 <script>
-/* ★ 2026-12-07 v12a — 스크롤할 때 맨 아래 여백을 200px → 60px 로 줄임. 기준: v12.
+/* ★ 2026-12-07 v12b — 자동 스크롤 기능 제거(스크롤바가 저절로 내려가던 현상). 기준: v12a.
+ * ★ 2026-12-07 v12a — 스크롤할 때 맨 아래 여백을 200px → 60px 로 줄임. 기준: v12.
  * ★ 2026-12-07 v12 — ① 빈 줄 접기(마지막으로 쓴 슬롯 줄까지만) ② 공간이 남으면 화면을 채울 때까지 확대(최대 1.8배). 기준: v11.
  * ★ 2026-12-07 v11 — TV·모니터 자동 맞춤(사장님 지시: 75인치 TV 에서 아래 줄이 잘리고 스크롤바도 안 보임).
  *   원인(v10c): 4K TV(폭 3840)에서 화면을 1.5배 확대했는데, 높이를 '100vh'(화면 높이)로 잡은 부분까지 1.5배가 돼
@@ -511,7 +512,7 @@ body > .topbar{flex:0 0 auto;}
  *   이제:
  *   ① 폭 기준 배율(1280~2560 은 1배, 더 크면 확대, 더 작으면 축소)을 정한 뒤, 높이·폭 단위(vh/vw)를 배율에 맞춰 다시 계산.
  *   ② 슬롯이 많아 세로로 넘치면 화면 전체를 알맞게 줄여 '한 화면에 전부' 보이게(최소 60%까지 — 그보다 작으면 읽기 어려움).
- *   ③ 그래도 넘치면(슬롯 아주 많을 때·작은 노트북) 원래 크기로 두고 굵은 스크롤바 + 자동 스크롤(천천히 아래로 → 잠깐 멈춤 → 위로). 사람이 만지면 30초 동안 멈춤.
+ *   ③ 그래도 넘치면(슬롯 아주 많을 때·작은 노트북) 원래 크기로 두고 굵은 스크롤바(마우스 휠로 내림). (v12b: 자동 스크롤 없음)
  *   데이터·동작은 그대로, 모양만. 창 크기·배율이 바뀌거나 슬롯이 바뀌면 바로 다시 맞춤. */
 (function(){
   var root = document.documentElement;
@@ -575,22 +576,7 @@ body > .topbar{flex:0 0 auto;}
   apply(widthZoom(window.innerWidth || 1920));
   var t = null;
   window.addEventListener('resize', function(){ clearTimeout(t); t = setTimeout(function(){ window.__boardFit(); }, 120); });
-  // ③ 자동 스크롤(넘칠 때만) — 사람이 마우스·터치·휠을 쓰면 30초 쉼
-  var touchedAt = 0, phase = 'top', phaseAt = Date.now();
-  ['wheel','touchstart','mousedown','keydown'].forEach(function(ev){ window.addEventListener(ev, function(){ touchedAt = Date.now(); }, { passive: true }); });
-  setInterval(function(){
-    try{
-      var b = document.getElementById('board');
-      if(!b || !last.scroll){ phase = 'top'; phaseAt = Date.now(); return; }
-      if(Date.now() - touchedAt < 30000){ phaseAt = Date.now(); return; }
-      var max = b.scrollHeight - b.clientHeight;
-      if(max <= 2) return;
-      var now = Date.now();
-      if(phase === 'top'){ if(now - phaseAt > 10000){ phase = 'down'; phaseAt = now; } return; }
-      if(phase === 'down'){ b.scrollTop = Math.min(max, b.scrollTop + 2); if(b.scrollTop >= max - 1){ phase = 'bottom'; phaseAt = now; } return; }
-      if(phase === 'bottom'){ if(now - phaseAt > 8000){ b.scrollTo({ top: 0, behavior: 'smooth' }); phase = 'top'; phaseAt = now; } return; }
-    }catch(e){}
-  }, 50);
+  // ★ v12b — 자동 스크롤 제거(사장님: 컴퓨터에서 스크롤바가 저절로 내려감 · TV 도 노트북 연결이라 마우스 사용). 넘치면 마우스 휠·스크롤바로 직접 내림.
 })();
 </script>
 </head>
