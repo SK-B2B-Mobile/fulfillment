@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v48-1204">
+<meta name="sk-build" content="v49-1207">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -1556,6 +1556,7 @@ async function authDoLogin(){
   btn.disabled = false; btn.textContent = 'Log In';
   if (res && res.ok){
     localStorage.setItem(AUTH_TOKEN_KEY, res.token);
+    try{ if(typeof _dw !== 'undefined'){ _dw.sessDead = ''; _dw.tokenFailAt = 0; } setTimeout(() => { try{ dwEnsureSignIn_(false); }catch(eL){} }, 0); }catch(eL2){} // ★ v49 — 로그인 즉시 Firebase 로그인
     localStorage.setItem(AUTH_NAME_KEY, res.name || id);
     localStorage.setItem(AUTH_DEPT_KEY, res.dept || '');
     localStorage.setItem(AUTH_EXPIRES_KEY, String(Date.now() + ((res.ttlSec || 21600) * 1000)));
@@ -2782,6 +2783,7 @@ document.addEventListener('DOMContentLoaded', function(){
     // 고침: slots를 배치ID로 한 번 더 감싸서(slots.<batchId>.<슬롯번호>)
     // 다른 배치의 증분이 물리적으로 같은 필드에 절대 섞이지 않게 함.
     window._pushFastScan = function(batchId, slot, qty){
+      if(!(_dwAuth && _dwAuth.currentUser)) return; // ★ v49(5-A) — 로그인 전엔 규칙이 막음 → 보내지 않음(1분 안전망이 따라잡음)
       if(!batchId || slot === null || slot === undefined || !qty) return;
       try{
         const bid = String(batchId);
@@ -2820,6 +2822,7 @@ document.addEventListener('DOMContentLoaded', function(){
     // (logScan, 진짜 데이터)와는 완전히 독립된 채널이라, 이게 실패하거나 늦어도
     // 스캔 저장에는 전혀 영향 없음 — await 하지 않고 흘려보냄.
     window._pushScanFastDelta = function(batchId, key, qty){
+      if(!(_dwAuth && _dwAuth.currentUser)) return; // ★ v49(5-A)
       if(!batchId || !key || !qty) return;
       try{
         setDoc(doc(db, 'mirror', 'scanFast_' + batchId), {
@@ -2868,7 +2871,7 @@ document.addEventListener('DOMContentLoaded', function(){
      *   서버(ScanStore v10)의 ss3Txn_ 과 같은 일: 문서 읽기 → 한 줄 붙이기(또는 취소 표시) → 읽은 버전일 때만 쓰기(Firestore 트랜잭션).
      *   스위치 문서·배치 표시 문서도 같은 트랜잭션에서 읽음 → 스위치가 바뀌거나 배치가 삭제 표시되면 커밋되지 않음(설계서 4장·11장 B1·M6).
      *   여기서 던지는 오류의 fb 값 = 서버로 넘기는 이유(통계용). 쓰는 칸은 규칙이 허용하는 6칸뿐(rowsJson·ids·dirty·rev·updatedAt·updatedMs). */
-    //   로그인 모듈은 직접 저장이 켜졌을 때만 불러옴(꺼져 있으면 v43 과 똑같이 아무것도 안 불러옴). 로그인은 이 탭의 메모리에만(새로고침·로그아웃하면 사라짐).
+    //   로그인 모듈: v49 부터 로그인한 기기는 항상 불러옴(규칙 B2 — 현황판 빠른 반영 쓰기에 로그인 필요). 로그인은 이 탭의 메모리에만(새로고침·로그아웃하면 사라짐).
     let _dwAuth = null, _dwAuthMod = null, _dwAuthLoading = null;
     const _dwLoadAuth = () => {
       if(_dwAuth) return Promise.resolve(_dwAuth);
@@ -3130,10 +3133,12 @@ function _dwMine_(){
   if(m.cwAll === true || !_dw.uid) return true;
   return _dwTargeted_(m, _dw.uid);
 }
+// ★ 2026-12-07 v49(5단계 5-A) — 로그인한 기기는 직접 저장 스위치와 상관없이 '항상' Firebase 로그인.
+//   이유: 현황판 빠른 반영(mirror scanFast·presence) 쓰기를 로그인한 기기만 허용하도록 Firestore 규칙(B2)을 잠그기 때문.
+//   스위치를 꺼도 로그아웃하지 않음(직접 저장 여부는 dwReason_ 이 따로 판단 — 동작 같음).
 function dwOnMeta_(m){
   _dw.meta = m || null;
-  if(_dwMine_()) dwEnsureSignIn_(false);
-  else if(_dw.signedAt){ _dw.signedAt = 0; try{ window._dwSignOut && window._dwSignOut(); }catch(e){} }
+  dwEnsureSignIn_(false);
 }
 // 서버에서 Firebase 토큰을 받아 로그인(50분마다 다시 — 서버가 계정 활성 여부를 매번 다시 확인)
 function dwEnsureSignIn_(force){
@@ -3143,12 +3148,19 @@ function dwEnsureSignIn_(force){
   if(!force && _dw.tokenFailAt && Date.now() - _dw.tokenFailAt < 5 * 60000) return Promise.resolve(false); // 실패 뒤 5분은 다시 묻지 않음
   const tok = (typeof authGetToken === 'function') ? authGetToken() : '';
   if(!tok) return Promise.resolve(false);
+  if(_dw.sessDead && _dw.sessDead === tok) return Promise.resolve(false); // ★ v49 — 끝난 세션으로는 다시 묻지 않음
   const g = _dw.gen;
   _dw.signing = (async () => {
     try{
       const r = await gasCall('fbToken', { token: tok });
       if(g !== _dw.gen) return false; // 그사이 로그아웃됨
-      if(!r || !r.ok || !r.fbToken){ _dw.tokenFailAt = Date.now(); _dw.signedAt = 0; return false; }
+      if(!r || !r.ok || !r.fbToken){
+        _dw.tokenFailAt = Date.now(); _dw.signedAt = 0;
+        // ★ v49(리뷰 H1) — Firebase 로그인도 끊어 '로그인 안 됨'이 화면 전체에 분명히 보이게(접속 표시는 예전 방식으로 자동 전환)
+        try{ window._dwSignOut && window._dwSignOut(); }catch(eO){}
+        if(r && r.error === 'session expired') _dw.sessDead = tok; // 로그인 세션이 끝남 → 다시 로그인할 때까지 묻지 않음(서버 호출 폭주 방지)
+        return false;
+      }
       const t0 = Date.now();
       const s = await window._dwSignIn(r.fbToken);
       const t1 = Date.now();
@@ -3166,7 +3178,10 @@ function dwEnsureSignIn_(force){
   })();
   return _dw.signing;
 }
-setInterval(() => { try{ if(_dwMine_() && _dw.signedAt && Date.now() - _dw.signedAt > 50 * 60000) dwEnsureSignIn_(true); }catch(e){} }, 60000);
+setInterval(() => { try{
+  if(_dw.signedAt && Date.now() - _dw.signedAt > 50 * 60000) dwEnsureSignIn_(true);   // 만료 전에 갱신(허용 문서 65분)
+  else if(!_dw.signedAt && authGetToken()) dwEnsureSignIn_(false);                     // ★ v49 — 로그인 직후·실패 뒤(5분 간격) 다시 시도
+}catch(e){} }, 60000);
 function dwNowMs_(){ return Math.round(Date.now() + (_dw.offset || 0)); }
 // 서버 batchNow_() 와 같은 모양: 'yyyy-MM-dd HH:mm:ss' (서버 스크립트 시간대 — 스위치 문서의 tz)
 function dwFmt_(ms, tz){
@@ -3325,6 +3340,7 @@ async function dwUndoScan_(scan){
     n++;
     if(typeof window._subscribeStoreMeta === 'function'){
       clearInterval(t);
+      try{ dwEnsureSignIn_(false); }catch(eS){} // ★ v49 — 스위치 문서를 기다리지 않고 바로 로그인
       try{ window._subscribeStoreMeta(m => { try{ dwOnMeta_(m); }catch(e){} }); }catch(e){ console.warn('[dw] 스위치 구독 실패 — 예전 방식', e); }
     } else if(n > 60){ clearInterval(t); }
   }, 1000);
@@ -4066,7 +4082,7 @@ async function doLogin(name){
 //   빠져 있었음). 이제 로그아웃 확정 시 4개 화면 전부 worker=''로 서버에 즉시
 //   보고(best-effort, 실패해도 로그아웃 자체는 그대로 진행)한 뒤 새로고침함.
 async function pingWorkerLogoutClear_(){
-  if(_presenceFsOn_()){ // ★ v35 — Firestore 문서를 비움(최대 2초만 기다림 — 실패해도 로그아웃은 그대로)
+  if(_presenceFsOn_() && window._dwUid && window._dwUid()){ // ★ v35 — Firestore 문서를 비움(최대 2초만 기다림 — 실패해도 로그아웃은 그대로) · v49: 로그인 안 됐으면 아래 예전 방식
     try{ _presenceLoggedOut_ = true; await Promise.race([ _presenceWriteNow_(true), new Promise(r => setTimeout(r, 2000)) ]); }catch(e){}
     return;
   }
@@ -13844,7 +13860,7 @@ function _presenceFallback_(why){
   if(_presenceFail_) return;
   // 규칙 거부가 아닌 일시 오류(네트워크 등)면 예전 방식으로 잠시 돌렸다가 60초 뒤 다시 연결 시도
   const permanent = /permission|unauth/i.test(String(why || ''));
-  if(!permanent) setTimeout(() => { if(_presenceFail_ && !_presencePermFail_){ _presenceFail_ = false; _presenceLive_ = false; _presenceSig_ = ''; _presenceStart_(); } }, 60000);
+  if(!permanent) setTimeout(() => { if(_presenceFail_ && !_presencePermFail_){ _presenceFail_ = false; _presenceLive_ = false; _presenceSig_ = ''; _presenceStart_(); } }, String(why) === 'nosign' ? 5 * 60000 : 60000); // ★ v49 — 로그인 문제면 5분 뒤 다시
   else _presencePermFail_ = true;
   _presenceFail_ = true;
   console.warn('[presence] 예전 방식(Apps Script)으로 돌아감:', why);
@@ -13856,12 +13872,32 @@ function _presenceFallback_(why){
 async function _presenceWriteNow_(cleared){
   if(_presenceFail_ || typeof window._presencePut !== 'function') return;
   if(_presenceLoggedOut_ && !cleared) return; // 로그아웃 중에는 다시 채우지 않음
+  // ★ v49(5-A) — 규칙(B2)이 로그인한 기기만 쓰게 하므로, 로그인 전이면 먼저 로그인(최대 몇 초). 안 되면 이번 신호는 건너뜀.
+  //   페이지를 연 뒤 3분 넘게 로그인이 안 되면(서버 장애 등) 예전 방식(Apps Script)으로 잠시 돌림(60초 뒤 다시 시도).
+  if(!(typeof authGetToken === 'function' && authGetToken())) return; // ★ v49(리뷰 M1) — 로그인 화면(계정 로그인 전)에서는 쓰지 않음(읽기만)
+  if(!(window._dwUid && window._dwUid())){
+    let okS = false;
+    try{ okS = await Promise.race([ dwEnsureSignIn_(false), new Promise(r => setTimeout(() => r(false), cleared ? 1500 : 8000)) ]); }catch(eS){}
+    if(!okS || !(window._dwUid && window._dwUid())){
+      if(!cleared && performance.now() > 3 * 60000) _presenceFallback_('nosign');
+      return;
+    }
+  }
   const body = _presenceBody_(!!cleared);
   _presenceLastSent_ = body.clientAt;
+  const tPut = Date.now(), sAt = _dw.signedAt || 0;
   try{ await window._presencePut(DEVICE_ID, body); }
   catch(e){
     const code = String((e && e.code) || '');
-    if(/permission|unauth/i.test(code)) _presenceFallback_(code); // 규칙이 막음 → 예전 방식
+    if(/permission|unauth/i.test(code)){
+      // ★ v49(리뷰 H1·M3) — 허용 문서가 만료됐을 수 있음.
+      //   · 이 쓰기가 '새로 받은 로그인 뒤에' 시작됐는데도 막힘 → 진짜 거부 → 예전 방식(영구)
+      //   · 최근 5분 안에 토큰 받기가 실패했음 → 잠시 예전 방식(5분 뒤 다시)
+      //   · 그 밖 → 한 번 새로 받고 다음 신호에서 다시
+      if(sAt && tPut >= sAt && tPut - sAt < 3 * 60000) _presenceFallback_(code);
+      else if(_dw.tokenFailAt && Date.now() - _dw.tokenFailAt < 5 * 60000) _presenceFallback_('nosign');
+      else { try{ dwEnsureSignIn_(true); }catch(eR){} }
+    }
     // 네트워크 일시 오류는 무시 — Firestore 가 자체적으로 다시 보내고, 1분 뒤 다음 신호
   }
 }
@@ -13911,7 +13947,7 @@ function _presenceStart_(){
       if(!_presenceLive_){ _presenceLive_ = true; _presenceWriteNow_(false); } // 처음 연결되면 바로 내 신호부터
       _presenceRecompute_();
       // 정리: 3일 넘게 신호 없는 기기 문서(브라우저 데이터 삭제 등으로 생긴 옛 기기)는 이 페이지에서 한 번만 지움 — 구독 읽기 양이 계속 늘지 않게
-      if(!_presenceCleaned_ && typeof window._presenceDelete === 'function'){
+      if(!_presenceCleaned_ && typeof window._presenceDelete === 'function' && window._dwUid && window._dwUid()){ // ★ v49 — 로그인 뒤에만(규칙 B2)
         _presenceCleaned_ = true;
         const nowS = Date.now() + _presenceOffset_;
         _presenceDocs_.filter(d => d.deviceId && d.deviceId !== DEVICE_ID && d.atMs !== null && !d.pending && (nowS - d.atMs) > 3 * 24 * 3600 * 1000)
