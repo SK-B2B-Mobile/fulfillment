@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v49-1207">
+<meta name="sk-build" content="v50-1208">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -3115,7 +3115,7 @@ function _bgInvMirror_(list){
 //   서버 스위치(storeMeta/config 의 cw03)가 켜지고 이 계정이 대상(cwAll 또는 cwUsers)일 때만 동작. 꺼져 있으면 v43 과 100% 같음.
 //   흐름: 스캔 번호(UUID)를 화면이 만듦 → Firestore 트랜잭션으로 직접 저장(서버와 같은 줄 모양) → 실패하면 같은 번호로 예전 logScan
 //         (서버가 같은 번호면 다시 넣지 않음) → 저장 뒤 서버 알림(scanNotify: 캐시 비움·검수 반영 — 바로 보냄, 배치당 동시 1개 + 대기 1개로 묶음).
-//   자동 보호: Firebase 로그인 안 됨·기기 시계 60초 넘게 틀림·1분 안 3번 연속 오류 → 이 기기는 예전 방식(10분 쉬고 다시).
+//   자동 보호: Firebase 로그인 안 됨·기기 시계 60초 넘게 틀림·1분 안 3번 연속 오류 → 이 기기는 예전 방식(3분 쉬고 다시 — v50, 시간 초과는 오류로 안 셈).
 // ═══════════════════════════════════════════════════════════
 const _dw = { gen: 0, meta: null, uid: '', signedAt: 0, signing: null, offset: 0, offOk: false, failTs: [], pauseUntil: 0, tokenFailAt: 0,
   pend: {}, timers: {}, stat: { d: 0, f: 0, msSum: 0, msMax: 0, r: {} } };
@@ -3219,12 +3219,14 @@ function dwStat_(kind, ms, reason){
   else { s.f++; if(reason) s.r[reason] = (s.r[reason] || 0) + 1; }
 }
 function dwNoteFail_(fb){
-  // 예상된 이유(스위치·문서 준비·번호 차이·크기)는 장애로 세지 않음 — 그 밖의 오류만 1분 안 3번이면 10분 쉼
-  if(['off','meta','nodoc','gen','size','docid','norow','cfg','aborted','failed-precondition'].indexOf(fb) >= 0) return; // 동시 저장 충돌도 장애 아님
+  // 예상된 이유(스위치·문서 준비·번호 차이·크기)는 장애로 세지 않음 — 그 밖의 오류만 1분 안 3번이면 3분 쉼
+  // ★ 2026-12-08 v50 — 시간 초과(timeout)도 세지 않음: 초과돼도 그 스캔은 바로 서버 저장으로 넘어가고 작업자는 기다리지 않음.
+  //   (12-08: 한 기기의 순간 와이파이 지연 6건 → 10분 쉼 → 그동안 19건이 서버로 넘어가 직접 저장 93%) · 쉬는 시간 10분 → 3분.
+  if(['off','meta','nodoc','gen','size','docid','norow','cfg','aborted','failed-precondition','timeout'].indexOf(fb) >= 0) return; // 동시 저장 충돌·시간 초과도 장애 아님
   if(fb === 'permission-denied' && Date.now() - (_dw.reSignAt || 0) > 5 * 60000){ _dw.reSignAt = Date.now(); dwEnsureSignIn_(true); } // 시계·허용 문서 다시 맞춤
   const now = Date.now();
   _dw.failTs = _dw.failTs.filter(t => now - t < 60000); _dw.failTs.push(now);
-  if(_dw.failTs.length >= 3){ _dw.pauseUntil = now + 10 * 60000; _dw.failTs = []; console.warn('[dw] 직접 저장 연속 실패 — 10분 동안 예전 방식'); }
+  if(_dw.failTs.length >= 3){ _dw.pauseUntil = now + 3 * 60000; _dw.failTs = []; console.warn('[dw] 직접 저장 연속 실패 — 3분 동안 예전 방식'); }
 }
 // 저장 뒤 서버 알림 — 서버 캐시를 비워야 다른 기기·이 기기의 다음 조회가 새 스캔을 보므로 바로 보냄.
 //   한 배치에 알림이 이미 가는 중이면 그동안 들어온 인보이스를 모아 끝난 뒤 한 번 더(동시에 1개 + 대기 1개 — 스캔이 몰려도 요청이 쌓이지 않음).
