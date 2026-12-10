@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v52-1210">
+<meta name="sk-build" content="v53-1210">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -5068,6 +5068,12 @@ function applyBatchPayload(res, opts){
   if(document.getElementById('v-pack') && document.getElementById('v-pack').classList.contains('active')) populatePvInvoiceSelect();
 }
 
+// ★ v53 — 부팅 때 배치 확인 결과가 '서버의 분명한 답'인지(정상 응답, 또는 그 배치가 없음/삭제됨). 시간 초과·연결 실패·서버 바쁨은 아님.
+function _bootBatchAnswered_(res){
+  if(!res) return false;
+  if(res.ok) return true;
+  return /batch not found|batch_deleted/i.test(String(res.error || ''));
+}
 async function restoreBatchFromServer(){
   if(!GAS_READY) { tryRestoreDraftFromLocalStorage(); return; } // 데모 모드: 임시저장만 시도
   checkOpenBatches(); // ★ 2026-07-10: 오늘 배치 여부와 무관하게, 완료 처리 안 된 배치는 항상 매니저에게 보여줌
@@ -5108,6 +5114,34 @@ async function restoreBatchFromServer(){
   let res;
   if(cached && cached.batchId){
     res = await gasQueryWithRetry('getBatch', { batchId: cached.batchId });
+    // ★ 2026-12-10 v53 — 서버가 '답'을 줄 때까지(완료·없음 포함) 기다림. 예전엔 응답이 늦거나(시간 초과) 연결이 실패해도
+    //   '이전 배치가 완료 처리됨'으로 보고 캐시를 지우고 화면을 초기화했음(12-10 11:45 실제 — 진행 중 배치인데 초기화).
+    //   이제 시간 초과·연결 실패·서버 바쁨이면 캐시 화면을 그대로 두고(스캔은 지금처럼 동기화 끝날 때까지 잠시 막음)
+    //   10초 → 20초 → 40초 → 60초 간격으로 다시 확인. 서버가 분명히 답하면(정상·완료·'batch not found') 예전과 똑같이 처리.
+    let _bw = 0;
+    // 그 사이 사람이 다른 배치로 옮겼으면(Switch batch 등) 이 확인은 그만두고 스캔 막힘을 풂(옛 배치를 다시 덮어쓰지 않게)
+    const _bootMoved = () => String(state.batchId || '') !== String(cached.batchId);
+    const _bootQuit = () => { if(_bootMoved()){ state.bootSyncPending = false; state._bootSlow = false; showBootSyncChip(false); return true; } return !state.bootSyncPending; };
+    if(_bootQuit()) return;
+    while(!_bootBatchAnswered_(res) && state.bootSyncPending){
+      if(_bw === 0){
+        console.warn('[boot] 배치 확인 응답 없음 — 캐시 화면 유지, 다시 확인 예정:', res && res.error);
+        state._bootSlow = true; // 스캔 막힘 안내 문구를 '서버 응답 지연'으로 바꿈
+        try{ toast('Server is slow — checking the batch again. Your screen stays as it is. (서버 응답이 늦어 배치를 다시 확인 중입니다 — 화면은 그대로 유지됩니다)', 'info'); }catch(eT){}
+      }
+      const _until = Date.now() + Math.min(60000, 10000 * Math.pow(2, Math.min(_bw, 3))) + Math.floor(Math.random() * 2000);
+      _bw++;
+      // 2초씩 나눠 기다리며 배치 이동을 바로 알아챔. 서버 연결 쉬는 중(v51)이면 쉬는 시간이 끝날 때까지 더 기다림.
+      while(Date.now() < _until || gasNetPaused_()){
+        await new Promise(r => setTimeout(r, 2000));
+        if(_bootQuit()) return;
+      }
+      res = await gasQuery('getBatch', { batchId: cached.batchId });
+      if(_bootQuit()) return; // 응답을 기다리는 사이 옮겼어도 그만
+    }
+    state._bootSlow = false;
+    if(_bw > 0) prefetchScanState = null; // 오래 기다렸으면 부팅 때 미리 받아 둔 스캔 진행은 버리고 새로 받음(옛 진행률로 스캔 판단 방지)
+    if(!_bootBatchAnswered_(res)) return; // (동기화 대기가 다른 경로로 끝난 경우 — 아무것도 지우지 않음)
     if(res.ok && res.batch && res.batch.status === 'completed'){
       // 마지막으로 작업하던 배치가 그새 완료 처리됐으면, 캐시를 지우고
       // "새로 고를 배치"가 필요한 상태로 전환(아래 없음-분기로 흘러가게 함)
@@ -8015,7 +8049,7 @@ function doScan(){
   if(state.bootSyncPending){
     el.innerHTML = `<div class="scan-result err">
       <div class="product-name" style="color:var(--amber)">🔄 서버와 동기화 중입니다</div>
-      <div class="product-meta" style="display:block; line-height:1.7; font-size:12px;">잠시(2~3초) 후 다시 스캔해주세요. 화면 위 파란 칩이 사라지면 준비 완료입니다.</div>
+      <div class="product-meta" style="display:block; line-height:1.7; font-size:12px;">${state._bootSlow ? 'The server is slow right now — the batch is being checked again automatically. Please wait, or use “Switch batch”. (서버 응답이 늦어 자동으로 다시 확인 중입니다. 잠시 기다리거나 Switch batch 를 이용하세요.)' : '잠시(2~3초) 후 다시 스캔해주세요. 화면 위 파란 칩이 사라지면 준비 완료입니다.'}</div>
     </div>`;
     scanFeedback('err');
     return;
