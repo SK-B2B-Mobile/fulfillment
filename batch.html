@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v50-1208">
+<meta name="sk-build" content="v51-1209">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -1536,8 +1536,9 @@ async function authPost(op, data){
   //   따로 하드코딩해두면 나중에 CONFIG.GAS_URL만 바꾸고 여긴 깜빡해 어긋날 위험이 있음.
   try{
     const res = await fetch(CONFIG.GAS_URL, { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: new URLSearchParams({ op, data: JSON.stringify(data) }) });
+    try{ _gasNetOk_(); }catch(eN){}
     return await res.json();
-  }catch(e){ return { ok:false, error:String(e && e.message || e) }; }
+  }catch(e){ try{ if(!(e && e.name === 'AbortError')) _gasNetFail_(); }catch(eN){} return { ok:false, error:String(e && e.message || e) }; }
 }
 async function authDoLogin(){
   const idEl = document.getElementById('authIdInput');
@@ -1602,7 +1603,11 @@ function authTranslateError_(msg){
   if (m.indexOf('영문과 숫자만') >= 0) return 'New password can only contain letters and numbers.';
   if (m.indexOf('계정을 찾을 수 없습니다') >= 0) return 'Account not found. Please log in again.';
   if (m.indexOf('session expired') >= 0) return 'Your session has expired. Please log in again.';
-  return 'Login failed. Please check your username and password.';
+  // ★ 2026-12-09 v51 — 서버에 아예 닿지 못한 경우(12-08 18:39 실제 사례: 구글이 창고 인터넷을 '요청 과다'로 잠시 막음 → "Failed to fetch")
+  //   예전엔 "아이디·비밀번호 확인" 문구가 떠서 비밀번호 문제로 오해했음 → 실제 원인을 보여줌.
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(m)) return 'Cannot reach the server (not a password problem). Google may be temporarily limiting this network, or the internet is down. Wait a few minutes and try again.';
+  if (/server_busy|too many times|timed out|exception/i.test(m)) return 'The server is busy right now (not a password problem). Please try again in a moment.';
+  return 'Login failed. Please try again.' + (m ? ' (' + m.slice(0, 80) + ')' : '');
 }
 function authLogout(){
   if(typeof _psvUnloadOk_ === 'function' && !_psvUnloadOk_()) return; // ★ v22 — 저장 안 된 스캔이 있으면 먼저 물어봄(로그아웃 처리 전에)
@@ -3145,7 +3150,9 @@ function dwEnsureSignIn_(force){
   if(!GAS_READY || typeof window._dwSignIn !== 'function') return Promise.resolve(false);
   if(_dw.signing) return _dw.signing;
   if(!force && _dw.signedAt && Date.now() - _dw.signedAt < 50 * 60000) return Promise.resolve(true);
-  if(!force && _dw.tokenFailAt && Date.now() - _dw.tokenFailAt < 5 * 60000) return Promise.resolve(false); // 실패 뒤 5분은 다시 묻지 않음
+  // ★ 2026-12-09 v51 — 실패 뒤 다시 묻는 간격 5분 → 1분(12-09: nosign 17건 — 갱신 실패 뒤 5분 동안 스캔이 모두 서버로 넘어감).
+  //   강제 갱신(force)도 1분 간격을 지킴(예전엔 50분 지난 뒤 스캔마다 서버에 토큰을 다시 물을 수 있었음).
+  if(_dw.tokenFailAt && Date.now() - _dw.tokenFailAt < 55000) return Promise.resolve(!!(_dw.signedAt && Date.now() - _dw.signedAt < 60 * 60000));
   const tok = (typeof authGetToken === 'function') ? authGetToken() : '';
   if(!tok) return Promise.resolve(false);
   if(_dw.sessDead && _dw.sessDead === tok) return Promise.resolve(false); // ★ v49 — 끝난 세션으로는 다시 묻지 않음
@@ -3155,6 +3162,11 @@ function dwEnsureSignIn_(force){
       const r = await gasCall('fbToken', { token: tok });
       if(g !== _dw.gen) return false; // 그사이 로그아웃됨
       if(!r || !r.ok || !r.fbToken){
+        // ★ 2026-12-09 v51 — 잠깐의 실패(네트워크·서버 바쁨)면 아직 유효한 로그인(받은 지 60분 안 — 허용 문서는 65분)을 그대로 씀.
+        //   로그인 세션이 끝났거나(계정 비활성 포함) 이미 60분이 지났으면 예전처럼 로그아웃.
+        if(_dw.signedAt && Date.now() - _dw.signedAt < 60 * 60000 && !(r && r.error === 'session expired')){
+          _dw.tokenFailAt = Date.now(); return true; // 아직 유효
+        }
         _dw.tokenFailAt = Date.now(); _dw.signedAt = 0;
         // ★ v49(리뷰 H1) — Firebase 로그인도 끊어 '로그인 안 됨'이 화면 전체에 분명히 보이게(접속 표시는 예전 방식으로 자동 전환)
         try{ window._dwSignOut && window._dwSignOut(); }catch(eO){}
@@ -3173,6 +3185,7 @@ function dwEnsureSignIn_(force){
       return true;
     }catch(e){
       console.warn('[dw] Firebase 로그인 실패 — 예전 방식으로 저장', e);
+      if(g === _dw.gen && _dw.signedAt && Date.now() - _dw.signedAt < 60 * 60000){ _dw.tokenFailAt = Date.now(); return true; } // ★ v51 — 아직 유효한 로그인은 유지
       _dw.tokenFailAt = Date.now(); _dw.signedAt = 0; return false;
     }finally{ _dw.signing = null; }
   })();
@@ -3180,7 +3193,7 @@ function dwEnsureSignIn_(force){
 }
 setInterval(() => { try{
   if(_dw.signedAt && Date.now() - _dw.signedAt > 50 * 60000) dwEnsureSignIn_(true);   // 만료 전에 갱신(허용 문서 65분)
-  else if(!_dw.signedAt && authGetToken()) dwEnsureSignIn_(false);                     // ★ v49 — 로그인 직후·실패 뒤(5분 간격) 다시 시도
+  else if(!_dw.signedAt && authGetToken()) dwEnsureSignIn_(false);                     // ★ v49 — 로그인 직후·실패 뒤 다시 시도(v51: 약 1분 간격)
 }catch(e){} }, 60000);
 function dwNowMs_(){ return Math.round(Date.now() + (_dw.offset || 0)); }
 // 서버 batchNow_() 와 같은 모양: 'yyyy-MM-dd HH:mm:ss' (서버 스크립트 시간대 — 스위치 문서의 tz)
@@ -3223,7 +3236,7 @@ function dwNoteFail_(fb){
   // ★ 2026-12-08 v50 — 시간 초과(timeout)도 세지 않음: 초과돼도 그 스캔은 바로 서버 저장으로 넘어가고 작업자는 기다리지 않음.
   //   (12-08: 한 기기의 순간 와이파이 지연 6건 → 10분 쉼 → 그동안 19건이 서버로 넘어가 직접 저장 93%) · 쉬는 시간 10분 → 3분.
   if(['off','meta','nodoc','gen','size','docid','norow','cfg','aborted','failed-precondition','timeout'].indexOf(fb) >= 0) return; // 동시 저장 충돌·시간 초과도 장애 아님
-  if(fb === 'permission-denied' && Date.now() - (_dw.reSignAt || 0) > 5 * 60000){ _dw.reSignAt = Date.now(); dwEnsureSignIn_(true); } // 시계·허용 문서 다시 맞춤
+  if(fb === 'permission-denied' && Date.now() - (_dw.reSignAt || 0) > 5 * 60000){ _dw.reSignAt = Date.now(); _dw.tokenFailAt = 0; dwEnsureSignIn_(true); } // ★ v51(리뷰) — 거부됐으면 1분 대기 없이 바로 새로 받음(5분에 1번) // 시계·허용 문서 다시 맞춤
   const now = Date.now();
   _dw.failTs = _dw.failTs.filter(t => now - t < 60000); _dw.failTs.push(now);
   if(_dw.failTs.length >= 3){ _dw.pauseUntil = now + 3 * 60000; _dw.failTs = []; console.warn('[dw] 직접 저장 연속 실패 — 3분 동안 예전 방식'); }
@@ -3362,12 +3375,14 @@ async function gasCall(op, data){
     fd.append('data', JSON.stringify(_mlOp ? Object.assign({}, data || {}, { mirrorLater: 1 }) : (data || {})));
     if(ctrl) timer = setTimeout(() => ctrl.abort(), 25000);
     const res = await fetch(CONFIG.GAS_URL, ctrl ? { method:'POST', body: fd, signal: ctrl.signal } : { method:'POST', body: fd });
+    try{ _gasNetOk_(); }catch(eN){}
     const out = await res.json();
     if(out && !out.ok && out.error === 'batch_deleted') noteDeletedFromRes_(out, data && data.batchId);
     if(_mlOp && out && out.ok && Array.isArray(out.mirrorInv)) _bgInvMirror_(out.mirrorInv);
     return out;
   }catch(e){
     console.error('gasCall failed:', op, e);
+    try{ if(!(e && e.name === 'AbortError')) _gasNetFail_(); }catch(eN){} // ★ v51 — 세기만 함(저장 요청은 절대 막지 않음)
     return { ok:false, error: (e && e.name === 'AbortError') ? '서버 응답 지연(25초)' : String(e) };
   }finally{
     if(timer) clearTimeout(timer);
@@ -3560,6 +3575,29 @@ async function pkFetchState_(slot, batchId, invoice, round){
 //   검사 대상이 아니라서 이 문제를 원천적으로 피해감. 서버(Code.gs json_())가
 //   이미 callback= 파라미터를 지원해서 별도 서버 수정 없이 바로 적용 가능.
 let _jsonpCounter = 0;
+// ★ 2026-12-09 v51 — 서버 연결 실패가 이어지면 '자동 반복 조회'만 잠깐 쉼(재시도 폭주 방지).
+//   12-08 18:39 실제 사례: 구글이 창고 인터넷(한 IP)을 '요청 과다'로 잠시 막음 → 모든 화면의 자동 조회가 실패하자마자
+//   JSONP 로 한 번 더 보내 요청이 두 배로 늘고 차단이 길어짐.
+//   규칙: 조회·저장이 '완전히' 실패(서버에 닿지 못함)하는 일이 3번 이어지면 자동 조회를 15초 → 30초 → 1분 → 2분 → 3분(최대) 쉼.
+//   한 번이라도 서버 응답을 받으면 바로 원래대로. 시간 초과(서버 바쁨)는 세지 않음(그건 gasGuard 가 따로 막음).
+//   ※ 쉬는 동안에도 스캔 저장·버튼 동작·로그인 등 '사람이 한 동작'은 그대로 보냄(검수 기록은 절대 미루지 않음).
+const _gasNet_ = { fails: 0, level: 0, until: 0 };
+const _GASNET_STEPS_ = [15, 30, 60, 120, 180];
+function _gasNetOk_(){
+  if(_gasNet_.level || _gasNet_.until) console.log('[net] 서버 연결 회복 — 자동 조회 다시 시작');
+  _gasNet_.fails = 0; _gasNet_.level = 0; _gasNet_.until = 0;
+}
+function _gasNetFail_(){
+  if(gasNetPaused_()) return; // 이미 쉬는 중에 함께 실패한 요청은 세지 않음(동시에 여러 개 실패해도 한 단계만 올라감 — 리뷰 M1)
+  _gasNet_.fails++;
+  if(_gasNet_.level > 0 || _gasNet_.fails >= 3){
+    const sec = _GASNET_STEPS_[Math.min(_gasNet_.level, _GASNET_STEPS_.length - 1)];
+    _gasNet_.until = Date.now() + Math.round(sec * 1000 * (0.85 + Math.random() * 0.3)); // 기기마다 살짝 다르게(동시에 몰리지 않게)
+    _gasNet_.level++; _gasNet_.fails = 0;
+    console.warn('[net] 서버 연결 실패 반복 — 자동 조회 약 ' + sec + '초 쉼 (단계 ' + _gasNet_.level + ')');
+  }
+}
+function gasNetPaused_(){ return Date.now() < _gasNet_.until; }
 // ★ 2026-11-10 — 같은 조회가 서버에서 아직 도는 중이면 겹쳐 보내지 않음(gasGuard, 맨 위 스크립트 참고)
 function jsonpGet(url, timeoutMs){ if (window.__GG && window.__GG.jsonp) return window.__GG.jsonp(url, timeoutMs || 15000, function(){ return jsonpGetRaw_(url, timeoutMs); }); return jsonpGetRaw_(url, timeoutMs); }
 function jsonpGetRaw_(url, timeoutMs){
@@ -3606,6 +3644,7 @@ async function gasQuery(op, params, timeoutMs){
   try{
     if(ctrl) timer = setTimeout(() => ctrl.abort(), limit);
     const res = await fetch(`${CONFIG.GAS_URL}?${qs}`, ctrl ? { signal: ctrl.signal } : undefined);
+    try{ _gasNetOk_(); }catch(eN){}
     return await res.json();
   }catch(e){
     // ★ 2026-08-19 신규 — fetch가 CORS 등으로 실패하면 JSONP로 한 번 더 시도
@@ -3616,8 +3655,11 @@ async function gasQuery(op, params, timeoutMs){
       return { ok:false, error: '응답이 ' + Math.round(limit/1000) + '초 안에 오지 않았습니다 (서버 혼잡 — 잠시 후 자동 재시도)' };
     }
     try{
-      return await jsonpGet(`${CONFIG.GAS_URL}?${qs}`, limit);
+      const _jr = await jsonpGet(`${CONFIG.GAS_URL}?${qs}`, limit);
+      try{ _gasNetOk_(); }catch(eN){}
+      return _jr;
     }catch(e2){
+      try{ if(!/server busy/i.test(String(e2 && e2.message || e2))) _gasNetFail_(); }catch(eN){} // ★ v51 — fetch·JSONP 둘 다 서버에 못 닿음(앞 요청 대기 중 'server busy'는 제외)
       const aborted = e && (e.name === 'AbortError');
       console.error('gasQuery 완전 실패(fetch+JSONP 둘다):', op, e2);
       return { ok:false, error: aborted ? ('응답이 ' + Math.round(limit/1000) + '초 안에 오지 않았습니다 (네트워크 확인)') : String(e2) };
@@ -6538,7 +6580,7 @@ function startScanPolling(){
   //   줌 — sales.html이 느려지는 진짜 원인이 이 폴링들의 누적이었음(실행
   //   기록으로 확인됨). 15초면 작업자가 여전히 "거의 실시간"으로 느끼면서도
   //   서버 부담은 거의 절반으로 줄어듦.
-  __scanPollTimer = setInterval(() => { if(!document.hidden) pollScanAndPickers(); }, 25000+jitter); // ★ 2026-10-27 — 숨겨진 탭은 폴링 안 함(복귀 시 즉시 갱신됨) // ★ 2026-09-03 재수정 — 15초→25초(최종 완화)
+  __scanPollTimer = setInterval(() => { if(!document.hidden && !gasNetPaused_()) pollScanAndPickers(); }, 25000+jitter); // ★ 2026-10-27 — 숨겨진 탭은 폴링 안 함(복귀 시 즉시 갱신됨) // ★ 2026-09-03 재수정 — 15초→25초(최종 완화)
   pollScanAndPickers(); // 첫 진입 시 대기 없이 바로 한 번 조회
 }
 let __activePickersTimer = null;
@@ -6555,9 +6597,16 @@ function stopScanPolling(){
 //   해결: visibilitychange로 "화면이 다시 보이게 됐다"를 감지하는 즉시
 //   구조/진행률을 강제로 한 번 더 받아온다(타이머가 알아서 돌아오길
 //   기다리지 않음). 배치가 로드돼 있을 때만 동작.
+let _visResyncAt_ = 0; // ★ v51
 document.addEventListener('visibilitychange', () => {
   if(document.visibilityState !== 'visible') return;
   if(!GAS_READY) return;
+  // ★ 2026-12-09 v51 — 탭을 자주 오가면 복귀할 때마다 조회 6~7개가 한꺼번에 나가던 것을 15초에 1번으로 제한.
+  //   서버 연결이 끊겨 쉬는 중이면 건너뜀(쉬는 시간이 끝나면 자동 조회가 다시 받아옴).
+  const _fsPing = () => { try{ if(_presenceFsOn_()) _presenceWriteSoon_(); }catch(eP){} }; // 접속 표시(Firestore)는 Apps Script 와 무관 — 항상 바로
+  if(gasNetPaused_()){ console.log('👁 화면 복귀 — 서버 연결 대기 중이라 재동기화 건너뜀'); _fsPing(); return; }
+  if(Date.now() - _visResyncAt_ < 15000){ _fsPing(); return; }
+  _visResyncAt_ = Date.now();
   console.log('👁 화면 복귀 감지 — 재동기화');
   if(state.batchId){
     refreshBatchStructure(true);
@@ -6577,7 +6626,7 @@ document.addEventListener('visibilitychange', () => {
 // ★ 2026-08-14 신규 — 위와 같은 이유로, 화면을 계속 켜놓고 있는 경우에도
 //   "완료된 배치" 목록이 스스로 낡지 않도록 60초마다 자체 갱신.
 // ★ 2026-09-03 신규(매니저 확정) — 60초→90초로 완화(전체 서버 부담 경감)
-setInterval(() => { if(GAS_READY && !document.hidden) checkOpenBatches(); }, 120000); // ★ 2026-09-03 재수정 — 90초→120초
+setInterval(() => { if(GAS_READY && !document.hidden && !gasNetPaused_()) checkOpenBatches(); }, 120000); // ★ 2026-09-03 재수정 — 90초→120초
 
 // ═══════════════════════════════════════════════════════════
 // ★ 2026-07-09 신규 — "고객사·상품 배정 구조" 자체도 주기적으로 재동기화
@@ -6722,7 +6771,7 @@ function startStructurePolling(){
   // ★ 2026-09-23 유지 — Firestore 미러가 살아있으면 이 폴링은 대부분 "이미 최신"
   //   상태를 다시 확인하는 셈이 되어 체감상 거의 항상 조용히 지나가지만, 미러 연결이
   //   끊기거나 실패하는 경우의 안전망으로 그대로 남겨둠(자동 폴백 원칙 — sales_v2.html과 동일).
-  __structPollTimer = setInterval(() => { if(!document.hidden) refreshBatchStructure(true); }, 90000+jitter); // ★ 2026-09-03 재수정 — 60초→90초
+  __structPollTimer = setInterval(() => { if(!document.hidden && !gasNetPaused_()) refreshBatchStructure(true); }, 90000+jitter); // ★ 2026-09-03 재수정 — 60초→90초
 }
 
 
@@ -13750,7 +13799,7 @@ async function pollActiveScanWorkers(){
 //   활성 판정 임계값(120초)에 비하면 여전히 3번 이상 여유가 있어서 "활성" 표시
 //   정확도에는 실질적 영향이 없음.
 setInterval(() => { if(!document.hidden) pingScanWorkerHeartbeat(); }, 60000); // ★ 2026-09-03 재수정 — 45초→60초
-setInterval(() => { if(!document.hidden) pollActiveScanWorkers(); }, 50000); // ★ 2026-09-03 재수정 — 35초→50초
+setInterval(() => { if(!document.hidden && !gasNetPaused_()) pollActiveScanWorkers(); }, 50000); // ★ 2026-09-03 재수정 — 35초→50초
 
 // ═══════════════════════════════════════════════════════════
 // ★ 2026-09-01 신규 — Workers 탭 실시간 근무 상태(전역, 배치 무관)
@@ -13823,7 +13872,7 @@ async function pollActiveWorkersGlobal(){
 //   30초→45초 / 20초→35초로 완화. Workers 탭 Active/Off 표시는 실시간성이
 //   덜 중요한 화면이라 이 정도 여유는 체감상 거의 차이 없음.
 setInterval(() => { if(!document.hidden) pingWorkerPresenceAll(); }, 60000); // ★ 2026-09-03 재수정 — 45초→60초
-setInterval(() => { if(!document.hidden) pollActiveWorkersGlobal(); }, 50000); // ★ 2026-09-03 재수정 — 35초→50초
+setInterval(() => { if(!document.hidden && !gasNetPaused_()) pollActiveWorkersGlobal(); }, 50000); // ★ 2026-09-03 재수정 — 35초→50초
 
 // ═══════════════════════════════════════════════════════════
 // ★ 2026-11-12 v35 신규(로드맵 5단계) — 작업자 접속 표시를 Firestore 로
