@@ -1251,6 +1251,10 @@ function __revPace_(d, key, isCur){
     var _maxSeenVer=0;   // 이 화면이 확인한 서버 버전 중 가장 큰 값 — 이보다 옛 미러는 그리지 않음(내 저장 뒤 옛 미러로 되돌아가는 것 방지)
     var _shownDataAt=0;  // 지금 화면 목록이 '언제 이후' 서버 값인지(직접 조회 보낸 시각 / 미러 받은 시각) — 저장(또는 저장 실패) 뒤 다시 맞출지 판단
     var MIRROR_LAG_FALLBACK_MS=120000, SAFETY_FETCH_MS=900000, MIRROR_SILENT_MS=480000;
+    // ★ 2026-12-10 v8(5-B1 — 창고 인터넷에서 나가는 Apps Script 요청 줄이기) — 미러가 살아 있고 아무 일도 없을 땐 버전 확인(op=ver)을 30초 → 2분마다.
+    //   예전처럼 30초마다 확인하는 경우: ⑥ 이 기기 저장(또는 저장 실패) 뒤 아직 서버 값으로 맞추지 않음 / ② 서버가 미러보다 새로운 상태를 지켜보는 중 / ③ 직전 버전 확인이 실패함.
+    //   건너뛰는 회차에도 '가드 때문에 못 그린 미러 값'이 화면 값보다 옛것이 아니면 그 자리에서 반영(예전 30초 확인과 같은 판단).
+    var VER_EVERY_MS=120000, _lastVerAt=0;
     // 미러가 '살아 있음': 구독 중 + 값이 있음 + 8분 안에 한 번은 받음(서버가 최소 3분마다 다시 씀 — 조용히 끊기면 예전 방식으로)
     function _mirrorHealthy_(){ return !!(_indexJobsMirrorUnsub && _lastMirrorPayload && Number(_lastMirrorPayload.ver) && (Date.now()-_lastMirrorAt)<MIRROR_SILENT_MS); }
     function _seeVer_(v){ const n=Number(v)||0; if(n>_maxSeenVer) _maxSeenVer=n; }
@@ -1510,6 +1514,13 @@ function __revPace_(d, key, isCur){
       if(Date.now()-State.lastSaveTime<CONFIG.SAVE_GRACE_MS){this.updateSyncIndicator('success');return;}
       if(!_mirrorHealthy_()){ await this.fetchData(); return; }                       // ① 미러 없음/끊김 → 예전 방식
       if(Date.now()-_lastDirectFetchAt>=SAFETY_FETCH_MS){ await this.fetchData(); return; } // ④ 안전망 15분
+      if(!(State.lastSaveTime && _shownDataAt<State.lastSaveTime) && !_mirrorLagSince && !_verFailN && (Date.now()-_lastVerAt)<VER_EVERY_MS){ // ★ v8 — 버전 확인 건너뛰는 회차
+        const mv0=Number(_lastMirrorPayload.ver)||0, cv0=Number(State.currentVersion)||0;
+        if(mv0>=cv0 && _lastMirrorPayload!==_appliedMirrorRef && (Date.now()-_lastTrustedJobsDataAt)>=10000){ this.applyJobsRes_(_lastMirrorPayload); _appliedMirrorRef=_lastMirrorPayload; _seeVer_(mv0); _shownDataAt=Math.max(_shownDataAt,_mirrorDataAt_(_lastMirrorPayload)); }
+        this.updateSyncIndicator('success');
+        return;
+      }
+      _lastVerAt=Date.now();
       const sv=await _fetchServerVer_();
       if(State.pendingSaves>0)return;
       if(Date.now()-State.lastSaveTime<CONFIG.SAVE_GRACE_MS){this.updateSyncIndicator('success');return;}
