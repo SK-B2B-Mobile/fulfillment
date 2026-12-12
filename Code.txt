@@ -5,6 +5,13 @@
  * - 헤더 이름 가변(대소문자/공백/특수문자)에도 안전
  * - Amount 저장 수정 (2026-02-19)
  * - 출고 예정 대시보드 (getShipSchedule) 추가 (2026-05-28)
+ * - ★ 2026-12-11 v61(기준 v60): 5단계 5-B1b — ① 새 요청 publishPickersMirror 연결(BatchPicking v66). ② 요청 수 집계(시간대별·요청 종류별, 대략값):
+ *     doGet·doPost 마다 캐시에 +1, 시간이 바뀌면 지난 1시간 합계를 기록(최근 72시간 보관). 편집기에서 showRequestStats() 로 확인. 시트는 건드리지 않음.
+ * - ★ 2026-12-07 v60(기준 v59): 5단계 5-A 짝 — fbToken(50분마다)이 로그인 세션을 6시간 연장(화면을 쓰는 동안 세션이 끊기지 않게). 그 밖은 v59 와 같음.
+ * - ★ 2026-12-03 v59(기준 v58): B단계 '화면 직접 저장' 1단계(서버 준비, ScanStore v10·BatchPicking v61 과 짝). 스위치가 꺼져 있으면 화면 동작은 v58 과 같음.
+ *     ① 화면 직접 저장이 켜져 있으면 로그인 성공 응답에 Firebase 로그인 토큰(fbToken·fbUid·fbExp)을 함께 줌(꺼져 있으면 v58 과 같음, 발급 실패해도 로그인은 성공)
+ *     ② fbToken — 로그인 세션으로 토큰 다시 받기(이미 로그인된 기기·50분마다 갱신). Users 시트에서 활성 계정인지 매번 다시 확인
+ *     ③ scanNotify 요청 연결(BatchPicking v61)
  * - ★ 2026-12-02 v58(기준 v57): 매출 요약(getRevenueSummary, index 화면 카드) 계산 가볍게 — 결과(합계·건수·날짜별·피커별)는 v57 과 똑같음.
  *     ① Jobs 시트는 필요한 칸(Amount·Ship Date·Status·Picker가 있는 구간)만 읽기(예전: 모든 칸)
  *     ② 보관 파일(Archive_Jobs)은 줄 수·칸 수가 그대로면 30분 동안 '완료 오더 목록'을 다시 쓰고 시트를 다시 읽지 않음
@@ -329,7 +336,9 @@ function login_(data) {
 
     try { sh.getRange(i + 2, 7).setValue(nowLocal_()); } catch (eLog) { /* best-effort, 로그인 자체는 성공 처리 */ }
 
-    return { ok: true, token: token, name: userInfo.name, dept: userInfo.dept, ttlSec: SESSION_TTL_SEC, mustChangePassword: mustChangePassword, workerName: workerName };
+    const _out = { ok: true, token: token, name: userInfo.name, dept: userInfo.dept, ttlSec: SESSION_TTL_SEC, mustChangePassword: mustChangePassword, workerName: workerName };
+    try { const _fb = (typeof ssFbLoginOn_ === 'function' && ssFbLoginOn_() && typeof ssFbIssue_ === 'function') ? ssFbIssue_(rowId) : null; if (_fb) Object.assign(_out, _fb); } catch (eFb) { /* 무시 — 화면은 서버 저장으로 동작 */ } // ★ v59 — 직접 저장이 켜져 있을 때만
+    return _out;
   }
   return { ok: false, error: '아이디 또는 비밀번호가 올바르지 않습니다.' };
 }
@@ -452,6 +461,29 @@ function validateSession_(token) {
   try { return JSON.parse(raw); } catch (e) { return null; }
 }
 
+// ★ v59 — 로그인 세션으로 Firebase 토큰 다시 받기. 계정이 비활성화됐으면 세션도 끊고 거절(직접 저장 권한은 최대 65분 안에 끝남)
+function fbToken_(data) {
+  const token = String((data && data.token) || '').trim();
+  const info = validateSession_(token);
+  if (!info) return { ok: false, error: 'session expired' };
+  try {
+    const sh = usersSheet_();
+    const last = sh.getLastRow();
+    const rows = last >= 2 ? sh.getRange(2, 1, last - 1, 5).getValues() : [];
+    const r = rows.find(x => String(x[0] || '').trim() === String(info.id || ''));
+    if (!r || !isUserActive_(r[4])) {
+      try { CacheService.getScriptCache().remove('session_' + token); } catch (e) { /* 무시 */ }
+      return { ok: false, error: 'session expired' };
+    }
+  } catch (eU) { return { ok: false, error: 'server_busy', detail: 'users_read_failed' }; }
+  // ★ 2026-12-07 v60 — 화면이 켜져 쓰이는 동안(50분마다 이 호출) 로그인 세션을 6시간 연장(예전: 로그인 후 6시간이면 무조건 끝남 →
+  //   오후에 Firebase 로그인 갱신이 끊겨 직접 저장·현황판 빠른 반영이 예전 방식으로 떨어질 수 있었음). 비활성 계정은 위에서 이미 끊김.
+  try { CacheService.getScriptCache().put('session_' + token, JSON.stringify(info), SESSION_TTL_SEC); } catch (eS) { /* 연장 실패해도 토큰 발급은 진행 */ }
+  const fb = (typeof ssFbIssue_ === 'function') ? ssFbIssue_(String(info.id || '')) : null;
+  if (!fb) return { ok: false, error: 'fb_token_failed' };
+  return Object.assign({ ok: true }, fb);
+}
+
 function logout_(data) {
   const token = String((data && data.token) || '').trim();
   if (token) { try { CacheService.getScriptCache().remove('session_' + token); } catch (e) {} }
@@ -572,7 +604,65 @@ function doGet(e) {
   } finally {
     const _ms = Date.now() - t0;
     _noteSlowReq_('GET', op + (_ms >= 5000 ? _slowReqTag_(_out) : ''), _ms);
+    _reqCount_('GET', op); // ★ v61 — 요청 수 집계(대략)
   }
+}
+/* ★ 2026-12-11 v61 — 요청 수 집계(5-B 효과 측정용). 응답이 나간 뒤 finally 에서 캐시에 +1 만 함(실패해도 무시, 요청 결과에 영향 없음).
+ *   동시에 들어온 요청끼리 덮어쓸 수 있어 '대략값'(조금 적게 셀 수 있음). 시간이 바뀌면 지난 1시간 합계를 스크립트 속성 'reqHist' 에 한 줄로 남김(최근 72줄). */
+function _reqHourKey_(d) { return Utilities.formatDate(d || new Date(), Session.getScriptTimeZone() || 'America/Los_Angeles', 'yyyy-MM-dd HH'); }
+function _reqCount_(kind, op) {
+  try {
+    const c = CacheService.getScriptCache();
+    const h = _reqHourKey_();
+    const k = 'rqc_' + h;
+    let o = {};
+    try { o = JSON.parse(c.get(k) || '{}') || {}; } catch (eP) { o = {}; }
+    const key = String(kind) + ':' + (String(op || '') || '?');
+    o[key] = (o[key] || 0) + 1;
+    c.put(k, JSON.stringify(o), 21600);
+    const lastH = c.get('rqc_last');
+    if (lastH !== h) {
+      if (!lastH || _reqArchiveHour_(c, lastH)) c.put('rqc_last', h, 21600); // ★ 남기기에 성공했을 때만 넘어감(실패하면 다음 요청이 다시 시도 — 리뷰 N2)
+    }
+  } catch (e) { /* 집계 실패는 무시 */ }
+}
+function _reqSummary_(o) {
+  let g = 0, p = 0; const per = [];
+  Object.keys(o || {}).forEach(k => { const n = Number(o[k]) || 0; if (k.indexOf('GET:') === 0) g += n; else p += n; per.push([k, n]); });
+  per.sort((a, b) => b[1] - a[1]);
+  return { get: g, post: p, top: per.slice(0, 6).map(x => x[0] + '=' + x[1]).join(' ') };
+}
+function _reqArchiveHour_(c, h) {
+  try {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(0)) return false; // 기다리지 않음(요청 응답을 늦추지 않게 — 리뷰 L4). 못 잡으면 다음 요청이 남김
+    try {
+      const pr = PropertiesService.getScriptProperties();
+      const arr = String(pr.getProperty('reqHist') || '').split('\n').filter(Boolean);
+      if (arr.some(l => l.indexOf(h + ' ') === 0)) return true; // 이미 남김
+      let o = {}; try { o = JSON.parse(c.get('rqc_' + h) || '{}') || {}; } catch (eP) { o = {}; }
+      const s = _reqSummary_(o);
+      arr.push(h + ' GET ' + s.get + ' / POST ' + s.post + ' | ' + s.top);
+      let txt = arr.slice(-72).join('\n');
+      while (txt.length > 8000) { const i = txt.indexOf('\n'); if (i < 0) { txt = txt.slice(-8000); break; } txt = txt.slice(i + 1); } // 속성 한 칸 9KB 한도(리뷰 L3)
+      pr.setProperty('reqHist', txt);
+      return true;
+    } finally { lock.releaseLock(); }
+  } catch (e) { return false; }
+}
+/** 편집기에서 실행: 시간대별 요청 수(대략). 지난 시간들은 기록(최근 72시간), 지금 시간은 진행 중 값. */
+function showRequestStats() {
+  const c = CacheService.getScriptCache();
+  const lines = ['=== 시간대별 Apps Script 요청 수 (대략값 · 5-B 효과 측정용) ==='];
+  const hist = String(PropertiesService.getScriptProperties().getProperty('reqHist') || '').split('\n').filter(Boolean);
+  if (!hist.length) lines.push('(아직 지난 시간 기록 없음 — v61 배포 후 1시간이 지나면 생김)');
+  hist.forEach(l => lines.push(l));
+  const h = _reqHourKey_();
+  let o = {}; try { o = JSON.parse(c.get('rqc_' + h) || '{}') || {}; } catch (eP) { o = {}; }
+  const s = _reqSummary_(o);
+  lines.push('--- 지금 시간(진행 중) ' + h + ' GET ' + s.get + ' / POST ' + s.post + ' | ' + s.top);
+  Logger.log(lines.join('\n'));
+  return lines.join('\n');
 }
 /* ★ 2026-11-13 v47 — 느린 요청(5초 이상)이 실패로 끝났는지 표시. 잠금 대기 초과(다른 저장이 문서 잠금을 오래 쥠)는 '⛔잠금대기실패', 그 밖의 실패는 '⚠실패'.
  *   5초 미만 요청은 확인하지 않음(평소 비용 0). 응답 앞부분 400자만 봄. */
@@ -936,6 +1026,7 @@ function doPost(e) {
   } finally {
     const _ms = Date.now() - t0;
     _noteSlowReq_('POST', op0 + (_ms >= 5000 ? _slowReqTag_(_out) : ''), _ms); // ★ v47 — 실패 표시
+    _reqCount_('POST', op0); // ★ v61 — 요청 수 집계(대략)
   }
 }
 function doPost_core_(e) {
@@ -1095,11 +1186,13 @@ function doPost_core_(e) {
   if (op === 'createBatch')    return json_(createBatch(data));
   if (op === 'assignSlots')    return json_(assignSlots(data));
   if (op === 'logScan')        return json_(_withReqId_(data, logScan));
+  if (op === 'scanNotify')     return json_(scanNotify(data)); // ★ v59 — 화면 직접 저장 뒤 알림(BatchPicking v61)
   if (op === 'undoScan')       return json_(undoScan(data));
   if (op === 'completeBatch')  return json_(completeBatch(data));
   // ★ 2026-09-03 신규 — 스캔 기록이 전혀 없는 배치만 안전하게 완전삭제
   if (op === 'deleteBatchIfEmpty') return json_(deleteBatchIfEmpty(data));
   if (op === 'logPickTiming')  return json_(logPickTiming(data));
+  if (op === 'publishPickersMirror') return json_(publishPickersMirror(data)); // ★ v61 — 5-B1b '지금 피킹 중' 사본(BatchPicking v66)
   // ★ 2026-07-14 신규 — "패킹완료·슬롯비우기" 버튼
   if (op === 'clearSlot')      return json_(clearSlot(data));
   if (op === 'setPackingMoved') return json_(setPackingMoved(data)); // ★ 2026-07-23 신규: 패킹존 이동 체크(순수 표시용)
@@ -1175,6 +1268,7 @@ function doPost_core_(e) {
   // ★ 2026-10-02 신규 — 접속 제한(로그인) 1단계
   if (op === 'login') return json_(login_(data));
   if (op === 'logout') return json_(logout_(data));
+  if (op === 'fbToken') return json_(fbToken_(data)); // ★ v59
   if (op === 'whoAmI') return json_(whoAmI_(data));
   if (op === 'changePassword') return json_(changePassword_(data));
   if (op === 'updateDepartment') return json_(updateDepartment_(data));
