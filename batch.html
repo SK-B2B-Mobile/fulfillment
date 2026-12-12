@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v53-1210">
+<meta name="sk-build" content="v54-1211">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -3056,8 +3056,13 @@ function subscribeBatchStructMirror_(batchId){
   if(_batchStructMirrorBatchId === batchId && _batchStructMirrorUnsub) return; // 이미 같은 배치 구독 중 — 중복 구독 방지
   _stopBatchStructMirrorSub();
   _batchStructMirrorBatchId = batchId;
+  window.__lastStructStr = null; // ★ v54(리뷰 M2) — 서버가 '확인 시각'만 갱신한(내용 같은) 사본은 다시 반영하지 않음. 직접 조회로 반영하면 비움(리뷰 N1).
+  //   예전엔 1분마다 같은 내용으로 스캔 목록을 다시 만들면서 진행 숫자가 잠깐 0으로 돌아갔다가 다시 채워졌음(그 사이 스캔 판단이 틀릴 수 있음).
   _batchStructMirrorUnsub = window._subscribeMirror('batch_' + batchId, (payload) => {
-    if(payload && payload.ok) applyBatchStructureResult_(payload, batchId, true, /*fromMirror*/ true);
+    if(!(payload && payload.ok)) return;
+    let _str = null; try{ _str = JSON.stringify(payload); }catch(eS){ _str = null; }
+    if(_str !== null && _str === window.__lastStructStr) return;
+    applyBatchStructureResult_(payload, batchId, true, /*fromMirror*/ true).then(applied => { if(applied !== false) window.__lastStructStr = _str; }).catch(() => {});
   });
 }
 
@@ -3390,6 +3395,8 @@ async function gasCall(op, data){
     const out = await res.json();
     if(out && !out.ok && out.error === 'batch_deleted') noteDeletedFromRes_(out, data && data.batchId);
     if(_mlOp && out && out.ok && Array.isArray(out.mirrorInv)) _bgInvMirror_(out.mirrorInv);
+    // ★ v54(5-B1b) — 피킹 시작·종료 저장이 끝난 '뒤' 다른 기기용 '지금 피킹 중' 사본을 바로 다시 쓰게 요청(기다리지 않음. 실패해도 1분 동기화가 씀)
+    if(op === 'logPickTiming' && out && out.ok && data && data.batchId){ const _b = data.batchId; setTimeout(() => { try{ gasCall('publishPickersMirror', { batchId: _b }).catch(() => {}); }catch(eP){} }, 0); }
     return out;
   }catch(e){
     console.error('gasCall failed:', op, e);
@@ -3616,7 +3623,34 @@ const MIRROR_FRESH_MS_ = 90000, DIRECT_SAFETY_MS_ = 10 * 60000;
 function _mirrorFresh_(docPath){
   try{ const r = window.__mirrorSeen && window.__mirrorSeen[docPath]; return !!(r && r.at && (Date.now() - r.at) < MIRROR_FRESH_MS_); }catch(e){ return false; }
 }
-const _directAt_ = { open: 0 }; // 마지막으로 서버에 직접 물은 시각(자동 조회 기준)
+const _directAt_ = { open: 0, sp: 0, struct: 0 }; // 마지막으로 서버에 직접 물은 시각(자동 조회 기준)
+// ★ 2026-12-11 v54(5-B1b) — 쉬는 배치만 사본으로. 아래가 '모두' 맞을 때만 스캔 진행·피킹 중(25초)·배치 구조(90초) 자동 조회를 건너뜀:
+//   ① 지금 스캔 화면(03 Scan & Sort)이 아님 — 스캔 화면에서는 예전처럼 25초마다 직접 확인(정확성 우선)
+//   ② 이 기기가 70초 안에 직접 스캔하지 않음  ③ 해당 사본이 90초 안에 서버가 다시 씀(신선)
+//   ④ (스캔 진행) 그 배치에 2분 동안 누구의 스캔도 없음 — 빠른 스캔 표시가 비어 있고 스캔 진행이 바뀌지 않음
+//   ⑤ 마지막 직접 조회가 10분 안(안전망)
+function _scanViewActive_(){ try{ const v = document.getElementById('v-scan'); return !!(v && v.classList.contains('active')); }catch(e){ return true; } }
+const _batchAct_ = { id: '', at: 0, sig: '' }; // 배치의 마지막 스캔 움직임(누구든)
+function _noteBatchActivity_(batchId, sig){
+  try{
+    if(!batchId) return;
+    if(_batchAct_.id !== batchId){ _batchAct_.id = batchId; _batchAct_.at = Date.now(); _batchAct_.sig = (sig == null ? '' : sig); return; } // 처음 보는 배치 = 움직임 있음으로 침
+    if(sig === null){ _batchAct_.at = Date.now(); return; } // 빠른 스캔 표시에 값이 있음 = 지금 스캔 중
+    if(sig !== _batchAct_.sig){ if(_batchAct_.sig !== '') _batchAct_.at = Date.now(); _batchAct_.sig = sig; }
+  }catch(e){}
+}
+function _batchScanIdle_(batchId){ return _batchAct_.id === batchId && _batchAct_.at > 0 && (Date.now() - _batchAct_.at) >= 120000; }
+function _scanSig_(ss){ try{ return JSON.stringify((ss && ss.doneMap) || {}) + '|' + ((ss && ss.issues && ss.issues.length) || 0); }catch(e){ return String(Date.now()); } }
+// '지금 피킹 중' 결과 순서 확인 — 배치마다 서버 번호(apVer, 피킹 시작·종료 때 커짐)를 따로 기억. 더 작은 번호(옛 값)는 버림.
+const _pkMaxVer_ = {};
+function _pkVerNum_(v){ const m = /([0-9]{13})/.exec(String(v || '')); return m ? Number(m[1]) : 0; }
+function _pkAccept_(res, batchId, fromMirror){
+  const v = _pkVerNum_(res && res.apVer), k = String(batchId || '');
+  const cur = _pkMaxVer_[k] || 0;
+  if(fromMirror && v && v < cur) return false; // 사본만 거름. 서버 직접 조회 결과는 항상 반영(리뷰 L1 — 번호가 꼬여도 화면이 멈추지 않게)
+  if(v > cur) _pkMaxVer_[k] = v;
+  return true;
+}
 function _mirrorSkip_(kind, docs){
   if(Date.now() - (_directAt_[kind] || 0) >= DIRECT_SAFETY_MS_) return false;
   for(const d of docs){ if(!_mirrorFresh_(d)) return false; }
@@ -5876,6 +5910,7 @@ function resetBatchFormForNewBatch(){
   _stopBatchStructMirrorSub();
   _stopScanStateMirrorSub();
   _stopScanFastDeltaSub(); // ★ 2026-09-25 신규 — mirror/scanFast_{batchId} 구독도 배치를 떠날 때 반드시 해지(리스너 누수 방지)
+  _stopPickersMirrorSub(); // ★ v54 — mirror/pickers_{batchId} 구독도 해지
   state.sumFile = null;
   state.custFiles = [];
   state.userHasUploaded = false;
@@ -6508,13 +6543,16 @@ async function pollScanState(){
 async function pollScanAndPickers(){
   if(!GAS_READY || !state.batchId) return;
   try{
-    const res = await gasQuery('getScanAndPickers', { batchId: state.batchId });
-    if(!res.ok) return;
+    const _pb = state.batchId; // ★ v54 — 응답이 오는 사이 배치를 바꿨으면 반영하지 않음
+    const res = await gasQuery('getScanAndPickers', { batchId: _pb });
+    if(!res.ok || _pb !== state.batchId) return;
+    _directAt_.sp = Date.now(); // ★ v54 — 직접 확인 성공 시각
     if(res.scanState && res.scanState.ok){
       _lastTrustedScanDataAt = Date.now(); // ★ 2026-09-23 — 라이브로 직접 확인한 최신 값
+      _noteBatchActivity_(_pb, _scanSig_(res.scanState)); // ★ v54
       applyScanStateRes(res.scanState);
     }
-    if(res.activePickers && res.activePickers.ok){
+    if(res.activePickers && res.activePickers.ok && _pkAccept_(res.activePickers, _pb, false)){ // ★ v54 — 직접 결과는 항상 반영(번호만 기억)
       state.activePickers = res.activePickers.active || {};
       state.activePickerInfo = res.activePickers.activeInfo || {}; _pickInfoAt = Date.now(); // ★ v46
       try{ pickEndPendingLoad_().forEach(x => { if(x.batchId === state.batchId){ delete state.activePickers[x.worker]; delete state.activePickerInfo[x.worker]; } }); }catch(eP){}
@@ -6551,6 +6589,26 @@ function _stopScanStateMirrorSub(){
 //   갱신) 확실히 최신인 값이 있으면, 그 뒤 70초(1분 미러 주기보다 여유있게) 동안은
 //   미러 구독에서 온 값을 건너뛴다.
 let _lastTrustedScanDataAt = 0;
+let _lastOwnScanAt = 0; // ★ v54 — 이 기기가 마지막으로 직접 스캔한 시각
+// ★ 2026-12-11 v54(5-B1b) — mirror/pickers_{batchId}('지금 피킹 중', 서버가 피킹 시작·종료 직후 + 매분 씀) 구독.
+let _pickersMirrorUnsub = null, _pickersMirrorBatchId = null;
+function _stopPickersMirrorSub(){
+  if(_pickersMirrorUnsub){ try{ _pickersMirrorUnsub(); }catch(e){} _pickersMirrorUnsub = null; }
+  _pickersMirrorBatchId = null;
+}
+function subscribePickersMirror_(batchId){
+  if(!window._subscribeMirror || !batchId) return;
+  if(_pickersMirrorBatchId === batchId && _pickersMirrorUnsub) return;
+  _stopPickersMirrorSub();
+  _pickersMirrorBatchId = batchId;
+  _pickersMirrorUnsub = window._subscribeMirror('pickers_' + batchId, (payload) => {
+    if(batchId !== state.batchId) return;
+    if(!payload || !payload.ok) return;
+    // ★ v54(리뷰 N4) — 옛 번호라 버린 사본은 '신선함'으로 치지 않음 → 자동 조회가 바로 직접 확인으로 돌아감
+    if(!_pkAccept_(payload, batchId, true)){ try{ if(window.__mirrorSeen && window.__mirrorSeen['pickers_' + batchId]) window.__mirrorSeen['pickers_' + batchId].at = 0; }catch(eF){} return; }
+    _applyActivePickersRes_(payload, batchId, /*fromMirror*/ true);
+  });
+}
 function subscribeScanStateMirror_(batchId){
   if(!window._subscribeMirror || !batchId) return;
   if(_scanStateMirrorBatchId === batchId && _scanStateMirrorUnsub) return; // 이미 같은 배치 구독 중
@@ -6559,6 +6617,7 @@ function subscribeScanStateMirror_(batchId){
   _scanStateMirrorUnsub = window._subscribeMirror('scanState_' + batchId, (payload) => {
     if(batchId !== state.batchId) return; // 그 사이 다른 배치로 전환됐으면 무시(Phase 1과 동일한 가드)
     if(!payload || !payload.ok) return;
+    _noteBatchActivity_(batchId, _scanSig_(payload)); // ★ v54 — 스캔 진행이 바뀌었으면 '움직임 있음'
     if((Date.now() - _lastTrustedScanDataAt) < 70000){
       console.log('[mirror] 최근(70초 이내) 직접 확인한 스캔 진행률이 있어 미러 푸시를 건너뜀 (batchId=' + batchId + ')');
       return;
@@ -6587,6 +6646,7 @@ function subscribeScanFastDelta_(batchId){
   _scanFastDeltaUnsub = window._subscribeMirrorRaw('scanFast_' + batchId, (data) => {
     if(batchId !== state.batchId) return; // 그 사이 다른 배치로 전환됐으면 무시
     _scanFastDeltaCache = (data && data.doneMap) || {};
+    if(Object.keys(_scanFastDeltaCache).length) _noteBatchActivity_(batchId, null); // ★ v54 — 누군가 방금 스캔함
     _applyScanFastBoost_();
   });
 }
@@ -6624,6 +6684,7 @@ function startScanPolling(){
   //   보정" 채널도 같이 구독 시작. 이게 바로 이번에 새로 구현한, 몇 초 안에
   //   다른 작업자 스캔이 보이게 하는 실제 경로.
   subscribeScanFastDelta_(state.batchId);
+  subscribePickersMirror_(state.batchId); // ★ v54
   if(__scanPollTimer) return; // 중복 시작 방지
   // ★ 2026-08-19 재수정(긴급, 요청 합치기) — 5초→8초 완화에 이어, 이번엔
   //   "스캔상태(8초)"와 "활성작업자(10초)" 두 개 타이머·두 개 요청을 하나로
@@ -6638,7 +6699,14 @@ function startScanPolling(){
   //   줌 — sales.html이 느려지는 진짜 원인이 이 폴링들의 누적이었음(실행
   //   기록으로 확인됨). 15초면 작업자가 여전히 "거의 실시간"으로 느끼면서도
   //   서버 부담은 거의 절반으로 줄어듦.
-  __scanPollTimer = setInterval(() => { if(!document.hidden && !gasNetPaused_()) pollScanAndPickers(); }, 25000+jitter); // ★ 2026-10-27 — 숨겨진 탭은 폴링 안 함(복귀 시 즉시 갱신됨) // ★ 2026-09-03 재수정 — 15초→25초(최종 완화)
+  __scanPollTimer = setInterval(() => {
+    if(document.hidden || gasNetPaused_()) return;
+    const _b = state.batchId;
+    // ★ v54(5-B1b) — 쉬는 배치·스캔 화면 밖에서만 사본으로 대체(조건은 _scanViewActive_ 위 설명). 하나라도 아니면 예전처럼 직접 확인.
+    if(_b && !_scanViewActive_() && (Date.now() - _lastOwnScanAt) >= 70000 && _batchScanIdle_(_b)
+       && _mirrorSkip_('sp', ['scanState_' + _b, 'pickers_' + _b])) return;
+    pollScanAndPickers(); // ★ v54 — 안전망 시각(_directAt_.sp)은 성공했을 때만 기록(리뷰 L5)
+  }, 25000+jitter); // ★ 2026-10-27 — 숨겨진 탭은 폴링 안 함(복귀 시 즉시 갱신됨) // ★ 2026-09-03 재수정 — 15초→25초(최종 완화)
   pollScanAndPickers(); // 첫 진입 시 대기 없이 바로 한 번 조회
 }
 let __activePickersTimer = null;
@@ -6729,7 +6797,9 @@ async function refreshBatchStructure(silent){
   try{
     const res = await gasQuery('getBatch', { batchId: state.batchId });
     if(!res.ok || !res.batch){ noteDeletedFromRes_(res, state.batchId); return false; } // ★ 2026-10-19 — 'batch not found'면 삭제된 배치
-    return await applyBatchStructureResult_(res, state.batchId, silent, /*fromMirror*/ false);
+    const _ok = await applyBatchStructureResult_(res, state.batchId, silent, /*fromMirror*/ false);
+    if(_ok !== false) window.__lastStructStr = null; // ★ v54(리뷰 N1) — 직접 반영 뒤엔 다음 사본을 내용이 같아도 다시 반영(되돌린 변경을 놓치지 않게)
+    return _ok;
   }catch(e){
     console.error('refreshBatchStructure failed:', e);
     return false;
@@ -6834,7 +6904,12 @@ function startStructurePolling(){
   // ★ 2026-09-23 유지 — Firestore 미러가 살아있으면 이 폴링은 대부분 "이미 최신"
   //   상태를 다시 확인하는 셈이 되어 체감상 거의 항상 조용히 지나가지만, 미러 연결이
   //   끊기거나 실패하는 경우의 안전망으로 그대로 남겨둠(자동 폴백 원칙 — sales_v2.html과 동일).
-  __structPollTimer = setInterval(() => { if(!document.hidden && !gasNetPaused_()) refreshBatchStructure(true); }, 90000+jitter); // ★ 2026-09-03 재수정 — 60초→90초
+  __structPollTimer = setInterval(() => {
+    if(document.hidden || gasNetPaused_()) return;
+    // ★ v54(5-B1b) — 스캔 화면 밖이고 배치 구조 사본이 신선하면 건너뜀(10분 안전망). 스캔 화면에서는 예전처럼 90초마다 직접 확인.
+    if(state.batchId && !_scanViewActive_() && _mirrorSkip_('struct', ['batch_' + state.batchId])) return;
+    Promise.resolve(refreshBatchStructure(true)).then(ok => { if(ok !== false) _directAt_.struct = Date.now(); }).catch(() => {}); // ★ v54 — 성공했을 때만 기록
+  }, 90000+jitter); // ★ 2026-09-03 재수정 — 60초→90초
 }
 
 
@@ -6875,7 +6950,14 @@ function gotoView(vid){
   if(vid==='v-pack-standalone'){ populatePsvWorkerSelect(); populatePsvInvoiceSelect(); }
   if(vid==='v-workers') { loadBatchWorkersFromServer(); pollActiveWorkersGlobal(); } // ★ 2026-07-16 / 2026-09-01: 명단 + 실시간 근무상태 최신으로
   // ★ 탭을 옮길 때마다 최신 스캔 현황을 즉시 한 번 더 당겨옴 (5초 폴링 사이 텀 줄이기)
-  if(vid==='v-slots' || vid==='v-scan' || vid==='v-log') pollScanState();
+  // ★ v54(5-B1b, 리뷰 M1) — 스캔 화면에 들어올 때 직접 확인한 진행률이 25초보다 오래됐으면(다른 화면에서 사본으로만 보던 경우),
+  //   서버 확인이 끝날 때까지(최대 8초) 스캔을 잠깐 막음 → 첫 스캔부터 최신 진행률로 판단. 끝나면(실패해도) 바로 풀림.
+  if(vid==='v-scan' && state.batchId && (Date.now() - _lastTrustedScanDataAt) > 25000){
+    state._enterScanSync = true; showBootSyncChip(true); // 안내 문구의 '파란 칩'을 같이 보여줌(리뷰 N3)
+    const _esDone = () => { state._enterScanSync = false; if(!state.bootSyncPending) showBootSyncChip(false); };
+    const _es = setTimeout(_esDone, 8000);
+    Promise.resolve(pollScanState()).catch(() => {}).then(() => { clearTimeout(_es); _esDone(); });
+  } else if(vid==='v-slots' || vid==='v-scan' || vid==='v-log') pollScanState();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -8046,7 +8128,7 @@ function doScan(){
   // ★ 2026-08-04 신규 — 부팅 캐시로 화면만 먼저 그려진 상태(서버 확인 전)에는
   //   스캔을 잠깐 막음. 그새 배치가 완료/교체됐을 수 있는데 옛 배치에 스캔이
   //   기록되면 안 되기 때문. 보통 2~3초 안에 서버 확인이 끝나고 자동 해제됨.
-  if(state.bootSyncPending){
+  if(state.bootSyncPending || state._enterScanSync){ // ★ v54 — 스캔 화면에 막 들어와 최신 진행률을 받는 중(최대 8초)
     el.innerHTML = `<div class="scan-result err">
       <div class="product-name" style="color:var(--amber)">🔄 서버와 동기화 중입니다</div>
       <div class="product-meta" style="display:block; line-height:1.7; font-size:12px;">${state._bootSlow ? 'The server is slow right now — the batch is being checked again automatically. Please wait, or use “Switch batch”. (서버 응답이 늦어 자동으로 다시 확인 중입니다. 잠시 기다리거나 Switch batch 를 이용하세요.)' : '잠시(2~3초) 후 다시 스캔해주세요. 화면 위 파란 칩이 사라지면 준비 완료입니다.'}</div>
@@ -8259,6 +8341,7 @@ function renderAllTargets(sku, pending, code){
     const qty = q.need - q.done;
     q.done = q.need;
     _lastTrustedScanDataAt = Date.now(); // ★ 2026-09-23 — 방금 이 기기가 직접 만든 최신 진행률(낙관적 갱신)
+    _lastOwnScanAt = Date.now(); // ★ v54
     logScan({barcode:code, sku:sku.sku, customer:q.customer, slot:q.slot, invoice:q.invoice, status:'pass', qty:qty});
     // ★ 2026-09-24 신규(Board 실시간 반영) — Board(TV) 화면의 해당 슬롯 숫자가
     // 최대 1분까지 안 기다리고 바로 올라가도록, Apps Script/Sheets를 거치지 않는
@@ -13808,8 +13891,18 @@ function populateWorkerSelect(){
 async function pollActivePickers(){
   if(!GAS_READY || !state.batchId) return;
   try{
-    const res = await gasQuery('getActivePickers', { batchId: state.batchId });
+    const _pb = state.batchId;
+    const res = await gasQuery('getActivePickers', { batchId: _pb });
     if(!res.ok) return;
+    _applyActivePickersRes_(res, _pb);
+  }catch(e){
+    console.error('pollActivePickers failed:', e);
+  }
+}
+// ★ v54(5-B1b) — '지금 피킹 중' 결과를 화면에 반영(직접 조회·사본 공통). 다른 배치 것이거나 옛 값(apVer 가 작음)이면 건너뜀.
+function _applyActivePickersRes_(res, batchId, fromMirror){
+  if(!res || !res.ok || batchId !== state.batchId || !_pkAccept_(res, batchId, !!fromMirror)) return;
+  try{
     state.activePickers = res.active || {};
     state.activePickerInfo = res.activeInfo || {}; _pickInfoAt = Date.now(); // ★ v46
     // ★ 2026-10-28 — 이 기기에서 '종료'를 눌렀지만 아직 서버에 못 보낸 작업자는 활성 목록에서 빼서, 화면이 '피킹 중'으로 되돌아가지(튕기지) 않게 함
