@@ -1,5 +1,13 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-11 v66(기준 v65) — 5단계 5-B1b '쉬는 배치의 화면 자동 조회를 서버 사본으로'(FirestoreSync v8z3 · Code v61 · batch v54 와 짝).
+ *   ① '지금 피킹 중' 계산을 두 부분으로 나눔: 시트 읽기 / 계산(_activePickersFromRows_). 결과·캐시 규칙은 v65 와 똑같음.
+ *      1분 동기화는 getActivePickersMulti_ 로 열린 배치 전부를 PickTiming 시트 '한 번' 읽어 계산(배치마다 따로 읽지 않음).
+ *   ② 결과에 apVer(피킹 시작·종료 때마다 바뀌는 번호)를 함께 돌려줌. 번호는 항상 커지게 만듦(이전+1 과 지금 시각 중 큰 값) —
+ *      화면이 옛 사본으로 되돌아가지 않게 비교하는 용도.
+ *   ③ publishPickersMirror(새 요청): 화면이 피킹 시작·종료 저장이 끝난 '뒤' 따로 보내면 '지금 피킹 중' 사본(mirror/pickers_<배치>)을 바로 씀
+ *      (작업자는 기다리지 않음. 실패해도 1분 동기화가 씀).
+ *   ④ 배치 삭제 시 pickers_ 사본에도 '삭제됨' 표시. 시트·저장 방식은 바뀌지 않음.
  * ★ 2026-12-04 v65(기준 v64) — 같은 배치·같은 페이지 중복 피킹 차단 강화(사장님 지시).
  *   ① '다시 피킹'(repick)은 매니저 승인 필수: 매니저 계정으로 로그인한 기기이거나, 매니저 ID·비밀번호 확인 시에만 허용(예전: 작업자가 확인창 OK 만 눌러도 통과).
  *   ② 페이지 없이 시작 불가(서버에서도 막음 — 빈 페이지는 중복 검사가 안 되므로).
@@ -4841,7 +4849,7 @@ function deleteBatchIfEmpty_bsCore_(data) {
 function _publishBatchDeletedMirror_(batchId) {
   const writes = [];
   _collectMirrorWrite_(writes, 'board_openBatches', getOpenBatches() || { ok: false });
-  ['slotProgress_', 'batch_', 'scanState_', 'unfulfilledAlerts_'].forEach(p => {
+  ['slotProgress_', 'batch_', 'scanState_', 'unfulfilledAlerts_', 'pickers_'].forEach(p => { // ★ v66 pickers_
     _collectMirrorWrite_(writes, p + batchId, { ok: false, deleted: true, batchId: batchId });
   });
   _firestoreBatchWrite_(writes);
@@ -4981,7 +4989,7 @@ function completeBatch(data) {
 function logPickTiming(data) {
   const r = logPickTimingCore_(data);
   // ★ 2026-10-28 — 시작/종료가 저장되면 '지금 피킹 중' 목록 캐시(4초)를 즉시 비움(안 비우면 방금 종료한 사람이 몇 초간 다시 '피킹 중'으로 보였음)
-  try { if (r && r.ok && data && data.batchId) { const _c = CacheService.getScriptCache(); _c.remove('activePickers_v1_' + data.batchId + '_meta'); _c.put('apVer_' + data.batchId, String(Date.now()) + Math.random().toString(36).slice(2, 6), 21600); } } catch (eC) { /* 무시 */ }
+  try { if (r && r.ok && data && data.batchId) { const _c = CacheService.getScriptCache(); _c.remove('activePickers_v1_' + data.batchId + '_meta'); _apVerBump_(_c, data.batchId); } } catch (eC) { /* 무시 */ }
   if (r && r.ok && data && data.action === 'start') {
     try { syncBatchJobsStart(data.batchId); } catch (e) { Logger.log('syncBatchJobsStart 실패: ' + e); }
   }
@@ -5164,27 +5172,38 @@ function logPickTimingCore_(data) {
  *       무시함(끄는 걸 깜빡한 걸로 간주).
  * 반환: { ok:true, active: { "작업자명": "14:02" (시작시각), ... } }
  * ============================================================ */
-function getActivePickers(batchId) {
+/* ★ v66 — apVer: 피킹 시작·종료 때마다 바뀌는 번호. 항상 앞 번호보다 커지게(이전 숫자+1 과 지금 시각 중 큰 값 + 임의 4자). */
+function _apVerNum_(v) { const m = /([0-9]{13})/.exec(String(v || '')); return m ? Number(m[1]) : 0; }
+function _apVerBump_(cache, batchId) {
+  const prev = _apVerNum_(cache.get('apVer_' + batchId));
+  const n = Math.max(Date.now(), prev + 1);
+  cache.put('apVer_' + batchId, String(n) + Math.random().toString(36).slice(2, 6), 21600);
+}
+function _apVerGet_(cache, batchId) {
+  let v = '';
+  try { v = cache.get('apVer_' + batchId) || ''; if (!v) { v = 'n' + Date.now() + Math.random().toString(36).slice(2, 6); cache.put('apVer_' + batchId, v, 21600); } } catch (eV) { v = 'x' + Date.now(); }
+  return v;
+}
+// ★ v66 — 캐시에서 꺼냄(번호가 같을 때만). 없거나 옛것이면 null
+function _activePickersFromCache_(cache, batchId, apVer) {
   try {
-    if (!batchId) return { ok: false, error: 'batchId required' };
-    // ★ 2026-08-19 신규(긴급) — 작업자 6명 이상이 각자 10초마다 이 함수를
-    //   호출해서 서버 부담이 큼. 다른 함수보다 짧게(4초) 캐싱 — 피킹 시작/종료
-    //   확인은 좀 더 즉각적이어야 하므로.
-    const _cache = CacheService.getScriptCache();
-    const _cacheKey = 'activePickers_v1_' + batchId;
-    // ★ v28 — 버전 표시(피킹 시작·종료 때마다 바뀜). 계산 시작 전 값을 결과와 함께 저장 → 계산 중에 바뀌었으면 그 결과는 다음 조회에서 버림.
-    //   그래서 4초 → 60초 보관해도 항상 최신(기기 20대가 25초마다 PickTiming 시트를 읽던 부담을 줄임)
-    let _apVer = '';
-    try { _apVer = _cache.get('apVer_' + batchId) || ''; if (!_apVer) { _apVer = 'n' + Date.now() + Math.random().toString(36).slice(2, 6); _cache.put('apVer_' + batchId, _apVer, 21600); } } catch (eV) { _apVer = 'x' + Date.now(); }
-    const _cached = _cacheGetChunked_(_cache, _cacheKey); // ★ 2026-09-25 신규 — 95000자 가드 버그 일괄 수정(청크 캐시)
-    if (_cached) {
-      const _o = JSON.parse(_cached);
-      if (_o._v === undefined) return _o;
-      if (_o._v === _apVer) { delete _o._v; return _o; }
-    }
-
-    const sh = picktimeSheetSafe_();
-    const last = sh.getLastRow();
+    const _cached = _cacheGetChunked_(cache, 'activePickers_v1_' + batchId);
+    if (!_cached) return null;
+    const _o = JSON.parse(_cached);
+    if (_o._v === undefined) return _o;
+    if (_o._v === apVer) { delete _o._v; if (_o.apVer === undefined) _o.apVer = String(apVer || ''); return _o; }
+  } catch (e) { /* 아래에서 새로 계산 */ }
+  return null;
+}
+function _activePickersToCache_(cache, batchId, apVer, result) {
+  try {
+    const _payload = JSON.stringify(Object.assign({ _v: apVer }, result));
+    // ★ v28 — 60초(피킹 시작·종료 때 버전이 바뀌므로 바로 새로 읽음). 단, 4시간 지난 세션을 '활성'에서 빼는 시간 판정은 최대 60초 늦을 수 있음(무해)
+    _cachePutChunked_(cache, 'activePickers_v1_' + batchId, _payload, 60);
+  } catch (eCache) { /* 캐시 저장 실패해도 정상 응답은 그대로 나감 */ }
+}
+// ★ v66 — PickTiming 시트에서 읽은 줄(rows)로 한 배치의 '지금 피킹 중'을 계산(v65 getActivePickers 의 계산 부분 그대로)
+function _activePickersFromRows_(batchId, rows, apVer) {
     const active = {};
     const STALE_MS = 4 * 60 * 60 * 1000; // 4시간
     const nowMs = Date.now();
@@ -5195,8 +5214,7 @@ function getActivePickers(batchId) {
     const lastPageRange = {};
     const activeInfo = {}; // ★ v63 — 작업자별 열린 세션 정보 { start:'MM-dd HH:mm'|'HH:mm', carried, pageRange, workMinutes }
     const sessions = []; // ★ v27 — 이 배치의 피킹 기록 전부(화면 '피킹 기록' 목록 + 같은 페이지 재시작 막기)
-    if (last >= 2) {
-      sh.getRange(2, 1, last - 1, 7).getValues().forEach(r => {
+    (rows || []).forEach(r => {
         if (String(r[0]) !== String(batchId)) return;
         try {
           const _hasEnd = (r[4] !== '' && r[4] !== null && r[4] !== undefined);
@@ -5225,14 +5243,75 @@ function getActivePickers(batchId) {
           lastPageRange[worker] = { pageRange: pageRange, ended: hasEnd };
         }
       });
-    }
-    const _result = { ok: true, active: active, activeInfo: activeInfo, lastPageRange: lastPageRange, sessions: sessions };
-    try {
-      const _payload = JSON.stringify(Object.assign({ _v: _apVer }, _result));
-      // ★ v28 — 60초(피킹 시작·종료 때 버전이 바뀌므로 바로 새로 읽음). 단, 4시간 지난 세션을 '활성'에서 빼는 시간 판정은 최대 60초 늦을 수 있음(무해)
-      _cachePutChunked_(CacheService.getScriptCache(), _cacheKey, _payload, 60);
-    } catch (eCache) { /* 캐시 저장 실패해도 정상 응답은 그대로 나감 */ }
+    return { ok: true, active: active, activeInfo: activeInfo, lastPageRange: lastPageRange, sessions: sessions, apVer: String(apVer || '') }; // ★ v66 apVer
+}
+function getActivePickers(batchId) {
+  try {
+    if (!batchId) return { ok: false, error: 'batchId required' };
+    // ★ 2026-08-19 신규(긴급) — 작업자 6명 이상이 각자 10초마다 이 함수를
+    //   호출해서 서버 부담이 큼. 다른 함수보다 짧게(4초) 캐싱 — 피킹 시작/종료
+    //   확인은 좀 더 즉각적이어야 하므로.
+    const _cache = CacheService.getScriptCache();
+    // ★ v28 — 버전 표시(피킹 시작·종료 때마다 바뀜). 계산 시작 전 값을 결과와 함께 저장 → 계산 중에 바뀌었으면 그 결과는 다음 조회에서 버림.
+    //   그래서 4초 → 60초 보관해도 항상 최신(기기 20대가 25초마다 PickTiming 시트를 읽던 부담을 줄임)
+    const _apVer = _apVerGet_(_cache, batchId);
+    const _hit = _activePickersFromCache_(_cache, batchId, _apVer);
+    if (_hit) return _hit;
+    const sh = picktimeSheetSafe_();
+    const last = sh.getLastRow();
+    const rows = (last >= 2) ? sh.getRange(2, 1, last - 1, 7).getValues() : [];
+    const _result = _activePickersFromRows_(batchId, rows, _apVer);
+    _activePickersToCache_(_cache, batchId, _apVer, _result);
     return _result;
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+/* ★ v66 — 여러 배치를 한꺼번에(1분 동기화용). 캐시에 있는 배치는 그대로, 없는 배치만 PickTiming 시트를 '한 번' 읽어 계산.
+ *   돌려주는 값: { <batchId>: getActivePickers 와 같은 결과 } — 실패한 배치는 빠짐. */
+function getActivePickersMulti_(batchIds) {
+  const out = {};
+  const ids = (batchIds || []).map(String).filter(Boolean);
+  if (!ids.length) return out;
+  const _cache = CacheService.getScriptCache();
+  const vers = {}, miss = [];
+  ids.forEach(id => {
+    vers[id] = _apVerGet_(_cache, id);
+    const hit = _activePickersFromCache_(_cache, id, vers[id]);
+    if (hit) out[id] = hit; else miss.push(id);
+  });
+  if (!miss.length) return out;
+  const sh = picktimeSheetSafe_();
+  const last = sh.getLastRow();
+  const rows = (last >= 2) ? sh.getRange(2, 1, last - 1, 7).getValues() : [];
+  miss.forEach(id => {
+    try {
+      const res = _activePickersFromRows_(id, rows, vers[id]);
+      _activePickersToCache_(_cache, id, vers[id], res);
+      out[id] = res;
+    } catch (e) { /* 그 배치만 빠짐 — 화면은 직접 조회로 대체 */ }
+  });
+  return out;
+}
+/* ★ 2026-12-11 v66 신규 — '지금 피킹 중' 사본(mirror/pickers_<배치>) 바로 쓰기. 입력 { batchId }.
+ *   화면(batch v54)이 피킹 시작·종료 저장이 성공한 '뒤에' 따로 보냄(작업자는 응답을 기다리지 않음).
+ *   같은 배치·같은 번호(apVer)를 3초 안에 다시 요청하면 건너뜀(중복 요청 보호). 실패해도 1분 동기화가 다시 씀. */
+function publishPickersMirror(data) {
+  try {
+    const batchId = String((data && data.batchId) || '').trim();
+    if (!batchId) return { ok: false, error: 'batchId required' };
+    const cache = CacheService.getScriptCache();
+    const ver = String(cache.get('apVer_' + batchId) || '');
+    const guardKey = 'pkPub_' + batchId;
+    if (ver && cache.get(guardKey) === ver) return { ok: true, skipped: 'recent' };
+    const res = getActivePickers(batchId);
+    if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'pickers failed' };
+    const writes = [];
+    _collectMirrorWrite_(writes, 'pickers_' + batchId, res);
+    const w = _firestoreBatchWrite_(writes);
+    if (!w || !w.ok) return { ok: false, error: 'mirror write failed' };
+    try { if (res.apVer) cache.put(guardKey, String(res.apVer), 3); } catch (eG) { /* 무시 */ }
+    return { ok: true, apVer: res.apVer || '' };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }
