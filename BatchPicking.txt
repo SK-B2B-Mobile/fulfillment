@@ -1,5 +1,12 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-14 v68(기준 v67) — 검수 담당자 '(Unknown)' 방지(현장: IN00500745, 12-14 11:36).
+ *   [원인] 검수 기록 경로 중 작업자 이름 없이 부르는 곳(1분 안전망 ss3DwAfterFlush_ 등)이 스캔 직후 알림(scanNotify, 이름 있음)보다 먼저 돌면
+ *     saveInspection 이 '(Unknown)'으로 씀 → 뒤에 온 알림은 '이미 같은 PASS'라 다시 안 써서 이름이 영영 빠짐.
+ *   [수정] _syncInspCore_ 가 작업자 이름을 못 받았으면, 방금 읽은 스캔 줄 중 '마지막 정상 스캔(수량>0)'의 작업자 이름을 씀(v67 의 늦은 채우기와 같은 방식).
+ *     - PASS/ISSUES 판정·검수 시각(Insp. End)은 예전과 똑같음(시각을 스캔 시각으로 바꾸는 것은 v67 늦은 채우기 경로에서만).
+ *     - 이름을 받은 호출은 예전과 100% 같음. 스캔 줄에도 이름이 없으면 예전처럼 '(Unknown)'.
+ *     - 단독 오더(PackScanLog)도 같은 방식.
  * ★ 2026-12-14 v67(기준 v66) — 늦게 등록된 오더의 검수(PASS) 누락 방지(현장: IN00502848·IN00502855, 12-14).
  *   [원인] 1차 스캔으로 슬롯이 다 찬 순간엔 Jobs 에 오더 줄이 아직 없어서 검수 기록을 건너뜀 → 나중에 줄이 생겨도 다시 쓰는 곳이 없었음.
  *   [수정] 피킹 자동 완료(syncBatchJobsDone)가 오더를 '지금' completed 로 바꿀 때 Inspection 칸이 비어 있으면 대기 목록에 넣음(시트 쓰기 없음).
@@ -3902,13 +3909,44 @@ function _inspForgetResult_(batchId, invoice, round) {
   try { CacheService.getScriptCache().remove(_inspMemoKey_(batchId, invoice, round)); } catch (e) { /* 무시 */ }
 }
 
-// ★ v67 — 늦은 채우기일 때만 마지막 스캔의 작업자·시각, 아니면 예전과 똑같이 ''·지금 시각
-function _inspLateWorker_() { return (__INSP_LATE_ && __INSP_LATE_.worker) ? __INSP_LATE_.worker : ''; }
+// ★ v67 — 늦은 채우기일 때만 마지막 스캔 시각, 아니면 예전과 똑같이 지금 시각(작업자 이름은 v68 부터 _syncInspCore_ 안의 _lastScan)
 function _inspLateEnd_() {
-  if (__INSP_LATE_ && __INSP_LATE_.has && !isNaN(__INSP_LATE_.ms)) return new Date(__INSP_LATE_.ms).toISOString();
+  if (__INSP_LATE_ && __INSP_LATE_.has) { const ms = _inspKeyMs_(__INSP_LATE_.k); if (!isNaN(ms)) return new Date(ms).toISOString(); } // 변환은 저장할 때 1번만
   return new Date().toISOString();
 }
+// ★ v68 — 스캔 줄 1개를 '마지막 정상 스캔' 기록에 반영(수량>0 만). 시각이 더 늦거나, 둘 다 시각을 모르면 뒤에 쌓인 줄 우선.
+//   속도: 줄마다 시각 변환 서비스(Utilities.parseDate)를 부르지 않음 — Date 는 밀리초, 'yyyy-MM-dd H:mm:ss' 글자는 자리를 맞춘 글자 그대로 비교
+//   (같은 형식끼리는 글자 순서 = 시간 순서). Date 와 글자가 섞였을 때만 그 글자를 변환.
+function _inspScanKey_(t) {
+  if (t instanceof Date) return isNaN(t.getTime()) ? {} : { d: t.getTime() };
+  const m = String(t || '').trim().match(/^(\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2}:\d{2})$/);
+  return m ? { s: m[1] + ' ' + (m[2].length < 2 ? '0' + m[2] : m[2]) + ':' + m[3] } : {};
+}
+function _inspKeyMs_(k) {
+  if (!k) return NaN;
+  if (k.d !== undefined) return k.d;
+  if (k.s !== undefined) return _inspRowMs_(k.s);
+  return NaN;
+}
+function _inspKeyGe_(a, b) { // a 가 b 보다 늦거나 같은가(둘 다 시각 있음)
+  if (a.d !== undefined && b.d !== undefined) return a.d >= b.d;
+  if (a.s !== undefined && b.s !== undefined) return a.s >= b.s;
+  const am = _inspKeyMs_(a), bm = _inspKeyMs_(b);
+  if (isNaN(am) || isNaN(bm)) return true; // 비교 불가 → 뒤에 쌓인 줄 우선
+  return am >= bm;
+}
+function _inspNoteScan_(o, r, qty) {
+  if (!o || !((Number(qty) || 0) > 0)) return;
+  const k = _inspScanKey_(r[2]);
+  const hasT = k.d !== undefined || k.s !== undefined;
+  const oHasT = !!o.k && (o.k.d !== undefined || o.k.s !== undefined);
+  if (!o.has || (!hasT ? !oHasT : (!oHasT || _inspKeyGe_(k, o.k)))) {
+    o.has = true; o.k = k; o.worker = String(r[3] || '').trim();
+  }
+}
 function _syncInspCore_(batchId, invoice, worker, force, round) {
+  // ★ v68 — 마지막 정상 스캔 기록: 늦은 채우기(v67)면 그 객체, 작업자 이름 없이 불렸으면 이 실행만의 객체, 그 밖엔 기록 안 함
+  const _lastScan = __INSP_LATE_ || (String(worker || '').trim() ? null : {});
   // ★ v39 A — 반복 계산 건너뛰기(일반 호출만). 이슈 버전은 계산 '전'에 먼저 잡아 둠(그 사이 바뀌면 다음 번에 다시 계산되게).
   const _fast = _inspFastOn_();
   const _ilSig = _fast ? _inspIlSig_(batchId) : '';
@@ -3999,6 +4037,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
       if (round && (Number(r[10]) || 2) !== Number(round)) return;
       const key = normBarcode_(r[4]) + '|' + String(r[5]);
       scannedByKey[key] = (scannedByKey[key] || 0) + (Number(r[9]) || 0);
+      _inspNoteScan_(_lastScan, r, r[9]); // ★ v68
     });
   } else if (batchId === STANDALONE_BATCH_ID) {
     const pl = packscanSheetSafe_();
@@ -4014,6 +4053,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
         if (round && (Number(r[10]) || 2) !== Number(round)) return;
         const key = normBarcode_(r[4]) + '|' + String(r[5]); // barcode|sku
         scannedByKey[key] = (scannedByKey[key] || 0) + (Number(r[9]) || 0); // Qty
+        _inspNoteScan_(_lastScan, r, r[9]); // ★ v68
       });
     }
   } else {
@@ -4028,13 +4068,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
         if (r[9] !== 'pass') return;
         const key = normBarcode_(r[4]) + '|' + String(r[5]); // barcode|sku ★ 2026-08-05: normBarcode_로 앞자리0 손실 방어
         scannedByKey[key] = (scannedByKey[key] || 0) + (Number(r[11]) || 0);
-        // ★ v67 — 늦은 채우기일 때만: 마지막 정상 스캔(수량>0)의 작업자·시각 기억
-        if (__INSP_LATE_ && (Number(r[11]) || 0) > 0) {
-          const ms = _inspRowMs_(r[2]);
-          if (!__INSP_LATE_.has || (isNaN(ms) ? isNaN(__INSP_LATE_.ms) : (isNaN(__INSP_LATE_.ms) || ms >= __INSP_LATE_.ms))) { // 시각을 모르면 뒤에 쌓인 줄 우선
-            __INSP_LATE_.has = true; __INSP_LATE_.ms = ms; __INSP_LATE_.worker = String(r[3] || '').trim();
-          }
-        }
+        _inspNoteScan_(_lastScan, r, r[11]); // ★ v67/v68 — 마지막 정상 스캔의 작업자·시각
       });
     }
   }
@@ -4107,7 +4141,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
   if (shouldBePass && (force || currentVal !== '✓ PASS')) {
     if (_fast) _inspForgetResult_(batchId, invoice, round);
     __INSP_ROW_HINT_ = _rowHint;
-    try { saveInspection({ invoice: invoice, pass: true, issues: [], inspector: worker || _inspLateWorker_(), inspEndAt: _inspLateEnd_() }); }
+    try { saveInspection({ invoice: invoice, pass: true, issues: [], inspector: String(worker || '').trim() || ((_lastScan && _lastScan.worker) || ''), inspEndAt: _inspLateEnd_() }); }
     finally { __INSP_ROW_HINT_ = null; }
     _expected = '✓ PASS'; _wrote = true;
   } else if (shouldBeIssues) {
@@ -4115,7 +4149,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
     if (force || currentVal !== expectedVal) {
       if (_fast) _inspForgetResult_(batchId, invoice, round);
       __INSP_ROW_HINT_ = _rowHint;
-      try { saveInspection({ invoice: invoice, pass: false, issues: issues, inspector: worker || _inspLateWorker_(), inspEndAt: _inspLateEnd_() }); }
+      try { saveInspection({ invoice: invoice, pass: false, issues: issues, inspector: String(worker || '').trim() || ((_lastScan && _lastScan.worker) || ''), inspEndAt: _inspLateEnd_() }); }
       finally { __INSP_ROW_HINT_ = null; }
       _wrote = true;
     }
