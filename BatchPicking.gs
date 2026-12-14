@@ -1,5 +1,17 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-14 v67(기준 v66) — 늦게 등록된 오더의 검수(PASS) 누락 방지(현장: IN00502848·IN00502855, 12-14).
+ *   [원인] 1차 스캔으로 슬롯이 다 찬 순간엔 Jobs 에 오더 줄이 아직 없어서 검수 기록을 건너뜀 → 나중에 줄이 생겨도 다시 쓰는 곳이 없었음.
+ *   [수정] 피킹 자동 완료(syncBatchJobsDone)가 오더를 '지금' completed 로 바꿀 때 Inspection 칸이 비어 있으면 대기 목록에 넣음(시트 쓰기 없음).
+ *     90초 뒤 다음 슬롯 조회 때 그 칸 1개만 다시 읽어서 여전히 비어 있을 때만 검수 반영(syncInspectionFromPicking_)을 1번 실행.
+ *     - 보통 흐름(스캔 직후 스캔 경로가 PASS 를 씀)에서는 90초 뒤 칸이 이미 차 있어서 칸 1개 읽고 끝 → 평소 부담 거의 없음.
+ *     - 판정은 예전과 같은 함수 — 다 안 찼거나 이슈가 맞지 않으면 아무것도 안 씀. 이미 값이 있으면 건드리지 않음. 오더마다 '한 번만' 시도.
+ *     - 이미 completed 였던 줄(매니저가 검수를 지운 줄 포함)은 대상이 아님 — 예전과 같음.
+ *     - 담당자·검수 끝 시각은 '그 오더의 마지막 정상 스캔'(작업자·시각)으로 채움(지금 시각·(Unknown) 대신). 이 경로에서만.
+ *     - 사람 작업자가 배정된 줄(상태는 그대로)도 같은 조건이면 대상. 등록 때부터 이미 completed 인 줄은 대상 아님(드묾 — 그때는 수동 재동기화).
+ *     - 한 번에 실제 계산 최대 1건·칸 확인 최대 10건(화면 조회가 느려지지 않게). 대기 목록은 모든 배치 공용 스크립트 속성 inspFillQ(하루 지난 항목은 버림).
+ *       어느 배치 화면의 슬롯 조회든 때가 되면 확인하므로, 그 배치를 아무도 안 보고 있어도 처리됨.
+ *     - 비상 시 스크립트 속성 INSP_FILL_OFF=1 → v66 과 똑같이 동작.
  * ★ 2026-12-11 v66(기준 v65) — 5단계 5-B1b '쉬는 배치의 화면 자동 조회를 서버 사본으로'(FirestoreSync v8z3 · Code v61 · batch v54 와 짝).
  *   ① '지금 피킹 중' 계산을 두 부분으로 나눔: 시트 읽기 / 계산(_activePickersFromRows_). 결과·캐시 규칙은 v65 와 똑같음.
  *      1분 동기화는 getActivePickersMulti_ 로 열린 배치 전부를 PickTiming 시트 '한 번' 읽어 계산(배치마다 따로 읽지 않음).
@@ -1925,6 +1937,22 @@ var __INSP_ML_ = null;
 // ★ 2026-11-10 v41 속도 — _syncInspCore_ 가 Jobs 에서 이 인보이스가 '정확히 1줄'임을 방금 확인했을 때만 그 줄 번호를 saveInspection(Code.gs)에 알려줌.
 //   saveInspection 은 그 칸을 1칸만 다시 읽어 맞으면 인보이스 열 전체를 또 읽지 않음(s.find 약 2초 절약). 호출이 끝나면 항상 비움.
 var __INSP_ROW_HINT_ = null;
+// ★ v67 — syncBatchJobsDone 의 '늦게 등록된 오더 검수 채우기'에서만 {} 로 켬 → _syncInspCore_ 가 마지막 정상 스캔의 작업자·시각을 담아 저장에 씀. 끝나면 항상 null.
+var __INSP_LATE_ = null;
+const INSP_FILL_MAX_ = 1;         // 한 번 조회에 실제 검수 계산 최대 건수
+const INSP_FILL_DELAY_MS_ = 90000; // 대기 목록에 넣은 뒤 이만큼 지나야 확인(스캔 경로가 먼저 쓸 시간)
+function _inspFillOn_() {
+  try { return PropertiesService.getScriptProperties().getProperty('INSP_FILL_OFF') !== '1'; } catch (e) { return false; }
+}
+// ★ v67 — 스캔 줄의 시각(Date 또는 'yyyy-MM-dd HH:mm:ss' 글자) → 밀리초(모르면 NaN)
+function _inspRowMs_(t) {
+  if (t instanceof Date) return t.getTime();
+  const str = String(t || '').trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2}$/.test(str)) {
+    try { return Utilities.parseDate(str, batchTz_(), 'yyyy-MM-dd H:mm:ss').getTime(); } catch (e) { return NaN; }
+  }
+  return NaN;
+}
 function _inspMlOn_() {
   try { return PropertiesService.getScriptProperties().getProperty('INSP_ML_OFF') !== '1'; } catch (e) { return false; }
 }
@@ -3874,6 +3902,12 @@ function _inspForgetResult_(batchId, invoice, round) {
   try { CacheService.getScriptCache().remove(_inspMemoKey_(batchId, invoice, round)); } catch (e) { /* 무시 */ }
 }
 
+// ★ v67 — 늦은 채우기일 때만 마지막 스캔의 작업자·시각, 아니면 예전과 똑같이 ''·지금 시각
+function _inspLateWorker_() { return (__INSP_LATE_ && __INSP_LATE_.worker) ? __INSP_LATE_.worker : ''; }
+function _inspLateEnd_() {
+  if (__INSP_LATE_ && __INSP_LATE_.has && !isNaN(__INSP_LATE_.ms)) return new Date(__INSP_LATE_.ms).toISOString();
+  return new Date().toISOString();
+}
 function _syncInspCore_(batchId, invoice, worker, force, round) {
   // ★ v39 A — 반복 계산 건너뛰기(일반 호출만). 이슈 버전은 계산 '전'에 먼저 잡아 둠(그 사이 바뀌면 다음 번에 다시 계산되게).
   const _fast = _inspFastOn_();
@@ -3994,6 +4028,13 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
         if (r[9] !== 'pass') return;
         const key = normBarcode_(r[4]) + '|' + String(r[5]); // barcode|sku ★ 2026-08-05: normBarcode_로 앞자리0 손실 방어
         scannedByKey[key] = (scannedByKey[key] || 0) + (Number(r[11]) || 0);
+        // ★ v67 — 늦은 채우기일 때만: 마지막 정상 스캔(수량>0)의 작업자·시각 기억
+        if (__INSP_LATE_ && (Number(r[11]) || 0) > 0) {
+          const ms = _inspRowMs_(r[2]);
+          if (!__INSP_LATE_.has || (isNaN(ms) ? isNaN(__INSP_LATE_.ms) : (isNaN(__INSP_LATE_.ms) || ms >= __INSP_LATE_.ms))) { // 시각을 모르면 뒤에 쌓인 줄 우선
+            __INSP_LATE_.has = true; __INSP_LATE_.ms = ms; __INSP_LATE_.worker = String(r[3] || '').trim();
+          }
+        }
       });
     }
   }
@@ -4066,7 +4107,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
   if (shouldBePass && (force || currentVal !== '✓ PASS')) {
     if (_fast) _inspForgetResult_(batchId, invoice, round);
     __INSP_ROW_HINT_ = _rowHint;
-    try { saveInspection({ invoice: invoice, pass: true, issues: [], inspector: worker || '', inspEndAt: new Date().toISOString() }); }
+    try { saveInspection({ invoice: invoice, pass: true, issues: [], inspector: worker || _inspLateWorker_(), inspEndAt: _inspLateEnd_() }); }
     finally { __INSP_ROW_HINT_ = null; }
     _expected = '✓ PASS'; _wrote = true;
   } else if (shouldBeIssues) {
@@ -4074,7 +4115,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
     if (force || currentVal !== expectedVal) {
       if (_fast) _inspForgetResult_(batchId, invoice, round);
       __INSP_ROW_HINT_ = _rowHint;
-      try { saveInspection({ invoice: invoice, pass: false, issues: issues, inspector: worker || '', inspEndAt: new Date().toISOString() }); }
+      try { saveInspection({ invoice: invoice, pass: false, issues: issues, inspector: worker || _inspLateWorker_(), inspEndAt: _inspLateEnd_() }); }
       finally { __INSP_ROW_HINT_ = null; }
       _wrote = true;
     }
@@ -9758,7 +9799,8 @@ function jobsCols_() {
     stTime: hdr[norm('Start Time')],
     enTime: hdr[norm('End Time')],
     stISO:  hdr[norm('StartAtISO')],
-    enISO:  hdr[norm('EndAtISO')]
+    enISO:  hdr[norm('EndAtISO')],
+    insp:   hdr[norm('Inspection')] // ★ v67
   };
 }
 
@@ -9847,14 +9889,15 @@ function syncBatchJobsDone(batchId, slots) {
     //   Jobs 시트 4개 열(약 5천 줄씩)을 통째로 읽었음(시트 호출 4번). 이제 먼저 '인보이스→줄 번호 목록'으로 그 오더들의 줄만 읽음
     //   (오더당 1번, 한 줄만). 그 줄의 인보이스 칸이 정말 같은지 확인하고, 목록에 없거나·다르거나·같은 인보이스가 두 줄 이상이면
     //   예전과 똑같이 4개 열 전체를 읽음. 무엇을 completed 로 쓰는지(안전장치 ①②③)는 예전과 100% 같음.
-    let invCol = null, statusCol = null, pickerCol = null, stISOCol = null, rowNums = null;
+    let invCol = null, statusCol = null, pickerCol = null, stISOCol = null, inspCol = null, rowNums = null;
+    const _fillOn = !!c.insp && String(batchId) !== String(STANDALONE_BATCH_ID) && _inspFillOn_(); // ★ v67 — 단독 오더(라운드별 판정)는 제외
     try {
       const _idx = (typeof getJobsInvoiceRowIndex_ === 'function') ? getJobsInvoiceRowIndex_() : null;
       if (_idx && !_idx['__skHasDup__']) {
         const _list = Object.keys(doneInv);
-        const _cs = [c.inv, c.status, c.picker, c.stISO].filter(Boolean);
+        const _cs = [c.inv, c.status, c.picker, c.stISO, _fillOn ? c.insp : 0].filter(Boolean); // ★ v67 Inspection 칸도
         const _minC = Math.min.apply(null, _cs), _w = Math.max.apply(null, _cs) - _minC + 1;
-        const fInv = [], fSt = [], fPk = [], fIso = [], fRow = [];
+        const fInv = [], fSt = [], fPk = [], fIso = [], fRow = [], fIn = [];
         let ok = _list.length > 0;
         for (let k = 0; ok && k < _list.length; k++) {
           const r = Number(_idx[_list[k]]) || 0;
@@ -9863,9 +9906,10 @@ function syncBatchJobsDone(batchId, slots) {
           if (String(v[c.inv - _minC] || '').trim() !== _list[k]) { ok = false; break; } // 목록이 낡음 → 예전 방식
           fInv.push([v[c.inv - _minC]]); fSt.push([v[c.status - _minC]]);
           fPk.push(c.picker ? [v[c.picker - _minC]] : ['']); fIso.push(c.stISO ? [v[c.stISO - _minC]] : ['']);
+          fIn.push((_fillOn && c.insp) ? [v[c.insp - _minC]] : ['']);
           fRow.push(r);
         }
-        if (ok) { invCol = fInv; statusCol = fSt; pickerCol = c.picker ? fPk : null; stISOCol = c.stISO ? fIso : null; rowNums = fRow; }
+        if (ok) { invCol = fInv; statusCol = fSt; pickerCol = c.picker ? fPk : null; stISOCol = c.stISO ? fIso : null; inspCol = (_fillOn && c.insp) ? fIn : null; rowNums = fRow; }
       }
     } catch (eFast) { rowNums = null; }
     if (!rowNums) {
@@ -9873,6 +9917,7 @@ function syncBatchJobsDone(batchId, slots) {
       statusCol = sh.getRange(2, c.status, n, 1).getValues();
       pickerCol = c.picker ? sh.getRange(2, c.picker, n, 1).getValues() : null;
       stISOCol  = c.stISO  ? sh.getRange(2, c.stISO,  n, 1).getValues() : null;
+      inspCol   = _fillOn ? sh.getRange(2, c.insp, n, 1).getValues() : null; // ★ v67
     }
     const nRows = rowNums ? rowNums.length : n;
 
@@ -9880,6 +9925,7 @@ function syncBatchJobsDone(batchId, slots) {
     const hhmm = fmtHHmm_(now), iso = fmtLocalISO_(now);
 
     let completed = 0;
+    const needInsp = []; // ★ v67 — [{inv,row}]
     const found = {}; // ★ v43 — Jobs에서 실제로 찾은 인보이스(완료됨/지금 완료/사람 배정)만 '처리됨'으로 기억
     for (let i = 0; i < nRows; i++) {
       const inv = String(invCol[i][0] || '').trim();
@@ -9891,7 +9937,11 @@ function syncBatchJobsDone(batchId, slots) {
       if (st === 'completed') continue;
       // 안전장치 ①: 사람이 직접 배정한 작업자가 있으면 건드리지 않음
       const pk = pickerCol ? String(pickerCol[i][0] || '').trim() : '';
-      if (pk && pk !== BATCH_PICKER_NAME) continue;
+      if (pk && pk !== BATCH_PICKER_NAME) {
+        // ★ v67 — 상태는 그대로 두지만, 슬롯이 다 찼는데 검수 칸이 비어 있으면 대기 목록 후보(스캔 경로도 작업자와 무관하게 씀)
+        if (inspCol && !String(inspCol[i][0] || '').trim()) needInsp.push({ inv: inv, row: rowNums ? rowNums[i] : i + 2 });
+        continue;
+      }
 
       const row = rowNums ? rowNums[i] : i + 2;
       // 시작 기록이 없으면(피킹 시작을 안 누른 배치 등) 지금 시각으로 같이 채움 —
@@ -9903,12 +9953,16 @@ function syncBatchJobsDone(batchId, slots) {
         if (c.stISO)  sh.getRange(row, c.stISO).setValue(iso);
       }
       sh.getRange(row, c.status).setValue('completed');
+      // ★ v67 — 지금 completed 로 바뀌는 줄인데 Inspection 이 비어 있으면 대기 목록 후보
+      if (inspCol && !String(inspCol[i][0] || '').trim()) needInsp.push({ inv: inv, row: row });
       if (c.enTime) sh.getRange(row, c.enTime).setValue(hhmm);
       if (c.enISO)  sh.getRange(row, c.enISO).setValue(iso);
       completed++;
     }
     if (completed) { bumpVersionKeepRowIdx_(); Logger.log('syncBatchJobsDone: ' + completed + '건 완료 처리 (' + batchId + ')'); }
-    return { ok: true, completed: completed, handled: Object.keys(found) };
+    // ★ v67 — 검수 빈 칸 대기 목록에 넣기(여기서는 시트·검수 계산 없음)
+    if (needInsp.length) { try { _inspFillEnqueue_(batchId, needInsp); } catch (eQ) { Logger.log('검수 대기 목록 저장 실패: ' + String(eQ && eQ.message || eQ)); } }
+    return { ok: true, completed: completed, inspQueued: needInsp.length, handled: Object.keys(found) };
   } catch (e) {
     Logger.log('syncBatchJobsDone 오류: ' + String(e && e.message || e));
     return { ok: false, error: String(e && e.message || e) };
@@ -9924,7 +9978,97 @@ function syncBatchJobsDone(batchId, slots) {
  * 지난번과 똑같으면 아무것도 하지 않고 즉시 빠져나옴(시트 접근 0회).
  * 새로 완료된 슬롯이 생겼을 때만 실제 동기화를 수행함.
  * ------------------------------------------------------------------- */
+/* ★ v67 — 검수 빈 칸 대기 목록(모든 배치 공용 1개). 스크립트 속성 inspFillQ = {"배치|인보이스":{"b","i","t":넣은시각ms,"r":줄번호,"n":다시넣은횟수}}.
+ *   캐시 inspFillDue = 가장 이른 확인 시각(빠른 확인용). 어느 배치의 슬롯 조회든(TV·batch·1분 사본) 때가 되면 목록 전체를 확인 →
+ *   그 배치를 아무도 안 보고 있어도 다른 화면 조회로 처리됨. 동시 실행 겹침은 드묾 — 겹쳐도 같은 값을 쓰거나 한 건을 놓치는 정도(v66 과 같은 상태).
+ */
+const INSP_FILL_Q_KEY_ = 'inspFillQ';
+const INSP_FILL_CHECK_MAX_ = 10; // 한 번 확인에서 칸을 읽어 보는 최대 건수
+function _inspFillReadQ_(props) {
+  try { const o = JSON.parse(props.getProperty(INSP_FILL_Q_KEY_) || '{}'); return (o && typeof o === 'object') ? o : {}; } catch (e) { return {}; }
+}
+function _inspFillSetDue_(q, now) {
+  const cache = CacheService.getScriptCache();
+  const ks = Object.keys(q);
+  if (!ks.length) { try { cache.remove('inspFillDue'); } catch (e) { /* 무시 */ } return; }
+  let due = Infinity;
+  ks.forEach(k => { due = Math.min(due, (Number(q[k].t) || 0) + INSP_FILL_DELAY_MS_); });
+  try { cache.put('inspFillDue', String(Math.max(due, now + 5000)), 21600); } catch (e) { /* 무시 */ }
+}
+function _inspFillEnqueue_(batchId, items) {
+  const props = PropertiesService.getScriptProperties();
+  const q = _inspFillReadQ_(props);
+  const now = Date.now();
+  items.forEach(it => {
+    if (!it || !it.inv) return;
+    const k = String(batchId) + '|' + it.inv;
+    if (!q[k]) q[k] = { b: String(batchId), i: it.inv, t: now, r: Number(it.row) || 0, n: 0 };
+  });
+  const val = JSON.stringify(q);
+  if (val.length >= 8500) { Logger.log('검수 대기 목록이 가득 참 — 이번 ' + items.length + '건은 넣지 못함(스캔 경로·수동 재동기화로 처리)'); return; }
+  props.setProperty(INSP_FILL_Q_KEY_, val);
+  _inspFillSetDue_(q, now);
+}
+// 반환: 대기 목록에 남은 건수(-1 = 이번엔 확인 안 함)
+function _inspFillDrain_() {
+  if (!_inspFillOn_()) return -1;
+  // 겹침 방지는 캐시 표시로만(스크립트 잠금은 1분 동기화가 쥔 채 이 함수가 불릴 수 있어 쓰지 않음). 겹쳐도 같은 값을 쓰므로 무해.
+  const cache = CacheService.getScriptCache();
+  const runKey = 'inspFillRun';
+  if (cache.get(runKey)) return -1;
+  cache.put(runKey, '1', 60);
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const q = _inspFillReadQ_(props);
+    const now = Date.now();
+    if (!Object.keys(q).length) { props.deleteProperty(INSP_FILL_Q_KEY_); _inspFillSetDue_(q, now); return 0; }
+    let ran = 0, checked = 0;
+    const removed = {}, requeue = {};
+    const c = jobsCols_();
+    const sh = SHEET_();
+    let last = 0, idx = null, idxTried = false;
+    Object.keys(q).sort((x, y) => (Number(q[x].t) || 0) - (Number(q[y].t) || 0)).forEach(k => {
+      const it = q[k] || {};
+      const t = Number(it.t) || 0;
+      const inv = String(it.i || ''), b = String(it.b || '');
+      if (!inv || !b || now - t > 86400000 || String(b) === String(STANDALONE_BATCH_ID)) { removed[k] = t; return; } // 하루 지남·이상한 항목은 버림
+      if (now - t < INSP_FILL_DELAY_MS_ || ran >= INSP_FILL_MAX_ || checked >= INSP_FILL_CHECK_MAX_) return; // 아직 이르거나 이번 몫 끝
+      checked++;
+      removed[k] = t; // 기본은 한 번만 시도(아래 '줄을 못 찾음'만 한 번 더)
+      if (!c.inv || !c.insp) return;
+      if (!last) last = sh.getLastRow();
+      // 줄 확인: 기억한 줄의 인보이스가 같으면 그 줄, 아니면 인보이스→줄 목록으로 다시 찾음(같은 인보이스 여러 줄이면 건너뜀 — 스캔 경로에 맡김)
+      const same = r => r >= 2 && r <= last && String(sh.getRange(r, c.inv).getValue() || '').trim() === inv;
+      let row = Number(it.r) || 0;
+      if (!same(row)) {
+        row = 0;
+        if (!idxTried) { idxTried = true; try { idx = getJobsInvoiceRowIndex_(); } catch (e) { idx = null; } }
+        if (idx && !idx['__skHasDup__'] && same(Number(idx[inv]) || 0)) row = Number(idx[inv]);
+      }
+      if (!row) { if (!(Number(it.n) >= 1)) requeue[k] = { b: b, i: inv, t: now, r: 0, n: 1 }; return; } // 줄 목록이 낡았을 수 있음 → 한 번만 다시
+      if (String(sh.getRange(row, c.insp).getValue() || '').trim()) return; // 이미 채워짐(보통 흐름) → 끝
+      ran++;
+      __INSP_LATE_ = {};
+      try { syncInspectionFromPicking_(b, inv, ''); Logger.log('검수 빈 칸 채우기 확인: ' + inv + ' (' + b + ')'); }
+      catch (eS) { Logger.log('검수 빈 칸 채우기 실패 (' + inv + '): ' + String(eS && eS.message || eS)); }
+      finally { __INSP_LATE_ = null; }
+    });
+    // 저장 직전에 다시 읽어 '이번에 지운 것'만 반영(그 사이 다른 실행이 넣은 항목을 잃지 않게)
+    const cur = _inspFillReadQ_(props);
+    Object.keys(removed).forEach(k => { if (cur[k] && (Number(cur[k].t) || 0) === removed[k]) delete cur[k]; });
+    Object.keys(requeue).forEach(k => { if (!cur[k]) cur[k] = requeue[k]; });
+    if (Object.keys(cur).length) props.setProperty(INSP_FILL_Q_KEY_, JSON.stringify(cur)); else props.deleteProperty(INSP_FILL_Q_KEY_);
+    _inspFillSetDue_(cur, now);
+    return Object.keys(cur).length;
+  } finally { try { cache.remove(runKey); } catch (e) { /* 무시 — 60초 뒤 자동 해제 */ } }
+}
+
 function maybeSyncBatchJobsDone_(batchId, slots) {
+  // ★ v67 — 검수 빈 칸 대기 목록 확인(때가 됐을 때만 — 캐시 1회 조회. 평소엔 아무것도 안 함)
+  try {
+    const due = Number(CacheService.getScriptCache().get('inspFillDue') || 0);
+    if (due && Date.now() >= due) _inspFillDrain_();
+  } catch (eD) { /* 무시 — 화면 조회를 막지 않음 */ }
   try {
     const doneList = (slots || [])
       .filter(s => s && s.status === 'done' && s.invoice)
@@ -9947,6 +10091,8 @@ function maybeSyncBatchJobsDone_(batchId, slots) {
       const raw = props.getProperty(pKey);
       if (raw) { const o = JSON.parse(raw); (o && o.inv ? String(o.inv).split(',') : []).forEach(x => { if (x) handled[x] = true; }); }
     } catch (e) { handled = {}; }
+    // ★ v67 — 캐시가 밀려 확인 시각을 잃었어도, 여기까지 오면 대기 목록을 한 번 봄
+    try { if (props && props.getProperty(INSP_FILL_Q_KEY_) && !CacheService.getScriptCache().get('inspFillDue')) _inspFillDrain_(); } catch (eD2) { /* 무시 */ }
     if (!doneList.some(x => !handled[x])) return;  // 새로 완료된 인보이스 없음 → 시트 접근 0회
     const res = syncBatchJobsDone(batchId, slots);
     if (props && res && res.ok && res.handled && res.handled.length) {
