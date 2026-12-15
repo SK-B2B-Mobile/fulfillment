@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v54-1211">
+<meta name="sk-build" content="v55-1214">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -5237,10 +5237,12 @@ async function restoreBatchFromServer(){
       if(ss && ss.ok){ applyScanStateRes(ss); scanStateApplied = true; }
     }catch(e){ /* 아래에서 일반 경로로 재시도 */ }
   }
-  if(!scanStateApplied) await pollScanState();
+  if(!scanStateApplied) scanStateApplied = (await pollScanState()) === true;
 
   state.bootSyncPending = false;
   showBootSyncChip(false);
+  // ★ v55(리뷰 반영) — 부팅 때 진행 수를 못 받았으면(진행 0으로 보임) 받을 때까지 스캔을 막고 3초마다 다시(최대 60초 — 그 뒤엔 예전처럼 풀림)
+  if(!scanStateApplied) _bootScanRetry_(state.batchId);
   document.querySelector('#dropSum .drop-title').textContent = '✓ 총량 리스트 (복원됨)';
   startScanPolling();
   startStructurePolling();
@@ -5918,6 +5920,7 @@ function resetBatchFormForNewBatch(){
   state.batchId = null;
   state.slots.forEach(s => { s.assignedTo = null; });
   state.scanIndex = {};
+  state.__scanIndexBatch = null; _ownDone = {}; // ★ v55 — 배치를 떠나면 기억 지움
   state.clearedInvoices = new Set();
   state.movedToPackingInvoices = new Set();
   state.takenOutInvoices = new Set(); // ★ 2026-08-07
@@ -6263,7 +6266,23 @@ function skuNormKey_(s){
   return String(s == null ? '' : s).trim().toUpperCase();
 }
 
-function buildScanIndex(){
+function buildScanIndex(opts){
+  // ★ 2026-12-14 v55 — 구조 재수신(applyBatchStructureResult_)일 때만: 다시 짜기 '전' 진행 수(done)를 기억했다가 그대로 되돌려 놓음.
+  //   [사고 12-14] 예전엔 다시 짜면서 모든 슬롯의 done 이 0이 됐고, 이어지는 진행 조회 응답(1~10초, 실패하면 다음 조회까지) 동안
+  //   이미 다 넣은 상품을 다시 스캔하면 '중복(over)'이 아니라 '정상(pass)'으로 저장됨(IN00503655 BODP04-MRCR 40→80 등).
+  //   같은 배치일 때만(배치 번호 확인). 되돌린 값은 다시 짜기 전과 같은 값이라 새로 pass 를 만들 수 없음. 서버 응답이 오면 그 값으로 바뀜.
+  const _keepPrev = {};
+  if(opts && opts.keepDone && state.scanIndex && state.__scanIndexBatch && state.__scanIndexBatch === state.batchId){
+    try{
+      Object.entries(state.scanIndex).forEach(([bc0, p0]) => {
+        [p0, ...((p0 && p0.altVariants) || [])].forEach(v0 => {
+          ((v0 && v0.queue) || []).forEach(q0 => {
+            if(q0 && (q0.done > 0 || q0.need !== q0.origNeed)) _keepPrev[q0.invoice + '|' + normBarcode(bc0) + '|' + v0.sku] = { d: q0.done, n: q0.need }; // 이슈로 줄어든 필요수량도 함께(리뷰 반영)
+          });
+        });
+      });
+    }catch(eK){ /* 기억 실패 → 예전처럼 0부터(서버 응답이 채움) */ }
+  }
   state.lastStructureSync = Date.now(); // ★ 2026-07-10: 진단용 — 큐가 언제 마지막으로 다시 짜였는지
   // ★ 2026-07-28 대폭 수정 — 실제 사고 발견: 같은 바코드가 서로 다른 두 SKU에
   //   중복으로 쓰이는 경우가 있음(예: "Premium Car Diffuser Flower Park" 12개와
@@ -6334,6 +6353,22 @@ function buildScanIndex(){
     }
   }
 
+  // ★ v55 — 기억해 둔 진행 수 되돌리기(필요수량을 넘지 않게)
+  const _kk = Object.keys(_keepPrev);
+  if(_kk.length){
+    Object.entries(state.scanIndex).forEach(([bc1, p1]) => {
+      [p1, ...(p1.altVariants || [])].forEach(v1 => {
+        v1.queue.forEach(q1 => {
+          const pv = _keepPrev[q1.invoice + '|' + normBarcode(bc1) + '|' + v1.sku];
+          if(pv){
+            if(typeof pv.n === 'number' && pv.n >= 0 && pv.n <= q1.origNeed) q1.need = pv.n; // 직전 필요수량(이슈 반영)을 유지 — 서버 응답이 오면 다시 계산됨
+            if(pv.d > 0) q1.done = Math.min(q1.need, pv.d);
+          }
+        });
+      });
+    });
+  }
+  state.__scanIndexBatch = state.batchId;
   // ★ 2026-07-10: 스캔해보기 전에 미리 발견 — 총량엔 있는데 어느 고객사에도
   //   안 붙은 SKU가 있으면(=버그였든, 진짜 아무도 안 시켰든) 조용히 넘어가지 않고
   //   즉시 매니저/작업자에게 경고. 이게 있었으면 지금까지의 시행착오를 많이 줄였을 것.
@@ -6449,7 +6484,16 @@ async function fetchOccupiedSlots(){
 //   서버 값으로 항상 덮어씀 (증분이 아니라 절대값 대입 → 어느 기기가
 //   스캔했든, 몇 대가 동시에 스캔하든 항상 정확하게 수렴함).
 // ═══════════════════════════════════════════════════════════
+// ★ 2026-12-14 v55 — 이 기기가 방금 채운 진행 수 기억(키 = invoice|바코드|SKU). 60초 지나거나 서버 값이 따라오면 지움. 취소(undo)하면 바로 지움.
+//   (리뷰 반영) 30초만 · 그 줄의 필요수량이 바뀌면(이슈 등록·취소) 해제 · 이슈 목록이 바뀌면 전부 해제 · 저장 실패면 해제.
+const OWN_DONE_HOLD_MS = 30000;
+let _ownDone = {};
+let _ownIssSig = null;
+function _ownDoneNote_(key, v, need){ try{ _ownDone[key] = { v: Number(v) || 0, n: Number(need) || 0, at: Date.now() }; }catch(e){} }
+function _ownDoneForget_(invoice, sku){ try{ Object.keys(_ownDone).forEach(k => { const a = k.split('|'); if(a[0] === String(invoice) && a.slice(2).join('|') === String(sku)) delete _ownDone[k]; }); }catch(e){} }
 function applyScanState(doneMap, scans, issueMap, issues){
+  // ★ v55(리뷰 반영) — 이슈 목록이 바뀌었으면(등록·취소·다른 기기) 내 스캔 보호를 모두 풀고 서버 값 그대로(이슈 취소 뒤 재스캔이 막히지 않게)
+  try{ const _is = JSON.stringify(issueMap || {}); if(_ownIssSig !== null && _is !== _ownIssSig) _ownDone = {}; _ownIssSig = _is; }catch(eIs){ _ownDone = {}; }
   // 1) 진행률(done)을 서버 진실값으로 갱신 — invoice|barcode|SKU 조합 기준
   // ★ 2026-07-28 수정 — 두 가지를 같이 고침:
   //   (a) 대표 변형(primary)만 순회하던 것을 altVariants까지 전부 순회하도록 확장
@@ -6481,6 +6525,12 @@ function applyScanState(doneMap, scans, issueMap, issues){
         //   버림) 합계에 반영함 — 이러면 "SKU 30/30"과 "수량 합계 100%"가 항상
         //   수학적으로 정확히 일치하고, 분자가 분모를 넘는 경우 자체가 생길 수 없음.
         if(q.done > q.need) q.done = q.need;
+        // ★ v55 — 이 기기가 60초 안에 직접 채운 줄은, 그걸 아직 모르는 옛 서버 응답이 낮추지 못하게(중복 pass 방지)
+        const _ow = _ownDone[key];
+        if(_ow){
+          if(Date.now() - _ow.at >= OWN_DONE_HOLD_MS || q.done >= _ow.v || q.need !== _ow.n) delete _ownDone[key]; // 만료 · 서버가 이미 반영 · 필요수량이 바뀜
+          else if(q.done < _ow.v) q.done = Math.min(q.need, _ow.v);
+        }
       });
     });
   });
@@ -6506,6 +6556,21 @@ function applyScanState(doneMap, scans, issueMap, issues){
 // ★ 2026-08-04 분리 — getScanState 응답을 화면에 반영하는 부분을 함수로 분리.
 //   부팅 속도 개선(restoreBatchFromServer의 병렬 선요청)에서 같은 응답 처리를
 //   재사용하기 위함. 동작은 기존 pollScanState와 완전히 동일.
+async function _bootScanRetry_(b){
+  state._bootScanStale = true; showBootSyncChip(true);
+  const t0 = Date.now(), deadline = t0 + 60000; // (리뷰 반영) 횟수가 아니라 시각으로 최대 60초
+  try{
+    while(Date.now() < deadline){
+      await new Promise(r => setTimeout(r, 3000));
+      if(state.batchId !== b) return;
+      if(_lastTrustedScanDataAt > t0) return; // 다른 조회(25초 자동 조회 등)가 이미 최신 진행 수를 받았음
+      if(Date.now() >= deadline) return;
+      if((await pollScanState()) === true) return;
+    }
+  } finally {
+    state._bootScanStale = false; if(!state.bootSyncPending && !state._enterScanSync) showBootSyncChip(false);
+  }
+}
 function applyScanStateRes(res){
   applyScanState(res.doneMap || {}, res.scans || [], res.issueMap || {}, res.issues || []);
   updateScanStats();
@@ -6529,12 +6594,16 @@ function applyScanStateRes(res){
 async function pollScanState(){
   if(!GAS_READY || !state.batchId) return;
   try{
-    const res = await gasQuery('getScanState', { batchId: state.batchId });
-    if(!res.ok) return;
+    const _pb0 = state.batchId;
+    const res = await gasQuery('getScanState', { batchId: _pb0 });
+    if(!res.ok) return false;
+    if(_pb0 !== state.batchId) return false; // ★ v55 — 응답 사이 배치를 바꿨으면 반영 안 함
     _lastTrustedScanDataAt = Date.now(); // ★ 2026-09-23 — 라이브로 직접 확인한 최신 값
     applyScanStateRes(res);
+    return true; // ★ v55 — 성공 여부(예전 호출부는 값을 쓰지 않음)
   }catch(e){
     console.error('pollScanState failed:', e);
+    return false;
   }
 }
 // ★ 2026-08-19 신규(긴급, 요청 합치기) — 반복 폴링(8/10초)에서만 이 통합
@@ -6880,7 +6949,7 @@ async function applyBatchStructureResult_(res, batchId, silent, fromMirror){
   //   드롭다운(파랑 오더 목록)도 최신으로 다시 채움
   if(document.getElementById('v-pack') && document.getElementById('v-pack').classList.contains('active')) populatePvInvoiceSelect();
 
-  buildScanIndex();
+  buildScanIndex({ keepDone: true }); // ★ v55 — 진행 수를 0으로 지우지 않음(위 buildScanIndex 설명)
   updateSlotQueueNumbers();
   await pollScanState(); // 구조를 새로 짰으니 진행률(done)도 즉시 다시 채워넣음
 
@@ -6954,7 +7023,7 @@ function gotoView(vid){
   //   서버 확인이 끝날 때까지(최대 8초) 스캔을 잠깐 막음 → 첫 스캔부터 최신 진행률로 판단. 끝나면(실패해도) 바로 풀림.
   if(vid==='v-scan' && state.batchId && (Date.now() - _lastTrustedScanDataAt) > 25000){
     state._enterScanSync = true; showBootSyncChip(true); // 안내 문구의 '파란 칩'을 같이 보여줌(리뷰 N3)
-    const _esDone = () => { state._enterScanSync = false; if(!state.bootSyncPending) showBootSyncChip(false); };
+    const _esDone = () => { state._enterScanSync = false; if(!state.bootSyncPending && !state._bootScanStale) showBootSyncChip(false); };
     const _es = setTimeout(_esDone, 8000);
     Promise.resolve(pollScanState()).catch(() => {}).then(() => { clearTimeout(_es); _esDone(); });
   } else if(vid==='v-slots' || vid==='v-scan' || vid==='v-log') pollScanState();
@@ -8128,7 +8197,7 @@ function doScan(){
   // ★ 2026-08-04 신규 — 부팅 캐시로 화면만 먼저 그려진 상태(서버 확인 전)에는
   //   스캔을 잠깐 막음. 그새 배치가 완료/교체됐을 수 있는데 옛 배치에 스캔이
   //   기록되면 안 되기 때문. 보통 2~3초 안에 서버 확인이 끝나고 자동 해제됨.
-  if(state.bootSyncPending || state._enterScanSync){ // ★ v54 — 스캔 화면에 막 들어와 최신 진행률을 받는 중(최대 8초)
+  if(state.bootSyncPending || state._enterScanSync || state._bootScanStale){ // ★ v55 — 부팅 때 진행 수를 아직 못 받음도 포함 // ★ v54 — 스캔 화면에 막 들어와 최신 진행률을 받는 중(최대 8초)
     el.innerHTML = `<div class="scan-result err">
       <div class="product-name" style="color:var(--amber)">🔄 서버와 동기화 중입니다</div>
       <div class="product-meta" style="display:block; line-height:1.7; font-size:12px;">${state._bootSlow ? 'The server is slow right now — the batch is being checked again automatically. Please wait, or use “Switch batch”. (서버 응답이 늦어 자동으로 다시 확인 중입니다. 잠시 기다리거나 Switch batch 를 이용하세요.)' : '잠시(2~3초) 후 다시 스캔해주세요. 화면 위 파란 칩이 사라지면 준비 완료입니다.'}</div>
@@ -8340,6 +8409,7 @@ function renderAllTargets(sku, pending, code){
   const results = pending.map(q => {
     const qty = q.need - q.done;
     q.done = q.need;
+    _ownDoneNote_(q.invoice + '|' + normBarcode(code) + '|' + sku.sku, q.done, q.need); // ★ v55 — 방금 내가 채운 값(60초 동안 옛 응답이 되돌리지 못하게)
     _lastTrustedScanDataAt = Date.now(); // ★ 2026-09-23 — 방금 이 기기가 직접 만든 최신 진행률(낙관적 갱신)
     _lastOwnScanAt = Date.now(); // ★ v54
     logScan({barcode:code, sku:sku.sku, customer:q.customer, slot:q.slot, invoice:q.invoice, status:'pass', qty:qty});
@@ -9031,6 +9101,7 @@ function logScan(entry){
         //   없는 상태이므로, 다음 폴링 때 화면에서 완료가 취소된 것처럼
         //   보일 수 있음. 작업자에게 명확히 알려서 다시 스캔하게 함.
         entry.saveFailed = true;
+        if(entry.status === 'pass') _ownDoneForget_(entry.invoice, entry.sku); // ★ v55(리뷰 반영) — 저장 실패한 줄은 보호 해제(다시 스캔하면 정상 저장되게)
         showSaveFailureBanner(
           `⚠️ 스캔 저장 실패 — ${entry.customer || entry.sku || '방금 스캔'}`,
           `바코드 ${entry.barcode || '-'} · 서버에 저장되지 않았습니다. 다시 스캔해주세요. (사유: ${res.error || '알 수 없음'})`
@@ -9442,7 +9513,7 @@ function renderFullLog(){
       if(!ok) return;
       for(const sku of Object.values(state.scanIndex).flatMap(entry => [entry, ...(entry.altVariants||[])])){
         const qi = sku.queue.find(x => x.invoice === scan.invoice);
-        if(qi && sku.sku === scan.sku){ qi.done = Math.max(0, qi.done - (scan.qty || 1)); break; }
+        if(qi && sku.sku === scan.sku){ qi.done = Math.max(0, qi.done - (scan.qty || 1)); _ownDoneForget_(scan.invoice, scan.sku); break; } // ★ v55 — 취소한 줄은 보호 해제
       }
       state.scans.splice(idx, 1);
       scan._undone = true;
