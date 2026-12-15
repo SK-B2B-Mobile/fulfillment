@@ -1,5 +1,12 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-14 v69(기준 v68) — 1차 검수 완료 판정을 '총수량 합계'에서 '상품(바코드)별 충족'으로(현장: IN00503655 잘못된 PASS, 12-14 17:30).
+ *   [원인] 완료 판정이 '스캔 합계 ≥ 필요 합계'라서, 한 상품이 중복 기록(40→80)되면 다른 3개 상품(25개)이 0개여도 PASS.
+ *   [수정] 상품별로 min(그 상품 스캔, 그 상품 필요−이슈)만 인정해서 합산 → 모든 상품이 각각 다 차야 완료.
+ *     - 상품줄(BatchItems)을 못 읽으면 예전 방식(합계) 그대로. 이슈·ADJ·취소·단독 오더 라운드 규칙은 그대로.
+ *     - 사전 확인(_syncInspPrecheck_)도 같은 기준(두 곳 판정이 항상 같게).
+ *     - 비상 시 스크립트 속성 INSP_PER_SKU_OFF=1 → v68 과 똑같이(합계 기준).
+ *   (짝: batch v55 — 화면이 진행 수를 다시 받는 순간 0이 되어 '중복'이 '정상'으로 저장되던 원인 자체를 막음)
  * ★ 2026-12-14 v68(기준 v67) — 검수 담당자 '(Unknown)' 방지(현장: IN00500745, 12-14 11:36).
  *   [원인] 검수 기록 경로 중 작업자 이름 없이 부르는 곳(1분 안전망 ss3DwAfterFlush_ 등)이 스캔 직후 알림(scanNotify, 이름 있음)보다 먼저 돌면
  *     saveInspection 이 '(Unknown)'으로 씀 → 뒤에 온 알림은 '이미 같은 PASS'라 다시 안 써서 이름이 영영 빠짐.
@@ -3805,15 +3812,39 @@ function _syncInspPrecheck_(batchId, invoice, round) {
   lines.forEach(l => { const k = normBarcode_(l.barcode); reqByK[k] = (reqByK[k] || 0) + (Number(l.reqQty) || 0); });
   iss.forEach(x => { issueQty += x.qty; const k = normBarcode_(x.barcode); issByK[k] = (issByK[k] || 0) + (Number(x.qty) || 0); });
   let effectiveTotal = 0;
-  Object.keys(reqByK).forEach(k => { effectiveTotal += Math.max(0, reqByK[k] - (issByK[k] || 0)); });
-  const scanned = _syncInspScanned_(batchId, invoice, round);
-  if (scanned === null) return null;
+  const effReq = {}; // ★ v69
+  Object.keys(reqByK).forEach(k => { effReq[k] = Math.max(0, reqByK[k] - (issByK[k] || 0)); effectiveTotal += effReq[k]; });
+  let scanned;
+  if (_inspPerSkuOn_()) {
+    const byK = _syncInspScanned_(batchId, invoice, round, true);
+    if (byK === null) return null;
+    scanned = _inspCovered_(effReq, byK); // ★ v69 — 상품별 충족만 인정
+  } else {
+    scanned = _syncInspScanned_(batchId, invoice, round);
+    if (scanned === null) return null;
+  }
   const isIssueOnly = issueQty > 0 && effectiveTotal === 0;
   const isComplete = (effectiveTotal > 0 && scanned >= effectiveTotal) || isIssueOnly;
   return isComplete ? null : { incomplete: true };
 }
 // 3) 과 같은 스캔 합계 — Firestore 방식이면 문서 행(같은 실행 안에서는 방금 저장한 값 재사용), 시트 방식이면 null(사전 확인 생략 → 예전 방식)
-function _syncInspScanned_(batchId, invoice, round) {
+// ★ v69 — 상품별 충족 판정 스위치(기본 켜짐)
+function _inspPerSkuOn_() {
+  try { return PropertiesService.getScriptProperties().getProperty('INSP_PER_SKU_OFF') !== '1'; } catch (e) { return true; }
+}
+// ★ v69 — 상품(바코드)별 충족 수량 합계. effReq = {정규화바코드: 필요−이슈(≥0)}, byKey = {'정규화바코드|SKU': 순 스캔(음수 가능)}.
+//   키마다 0 밑으로 안 내려가게 고정(예전과 같음) → 바코드별로 합침 → 필요수량까지만 인정.
+function _inspCovered_(effReq, byKey) {
+  const byBc = {};
+  Object.keys(byKey).forEach(k => {
+    const bc = String(k).split('|')[0];
+    byBc[bc] = (byBc[bc] || 0) + Math.max(0, Number(byKey[k]) || 0);
+  });
+  let covered = 0;
+  Object.keys(effReq).forEach(bc => { covered += Math.min(Math.max(0, Number(effReq[bc]) || 0), byBc[bc] || 0); });
+  return covered;
+}
+function _syncInspScanned_(batchId, invoice, round, wantMap) {
   const byK = {};
   if (batchId === STANDALONE_BATCH_ID) {
     return null; // 단독 오더는 사전 확인 안 함(위 설명)
@@ -3829,6 +3860,7 @@ function _syncInspScanned_(batchId, invoice, round) {
       byK[key] = (byK[key] || 0) + (Number(r[11]) || 0);
     });
   }
+  if (wantMap) return byK; // ★ v69
   let scanned = 0;
   Object.keys(byK).forEach(k => { scanned += Math.max(0, byK[k]); });
   return scanned;
@@ -3995,6 +4027,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
   //   판정 → Inspection이 시트에 안 써졌음. 이제 상품(바코드)별로 "필요 − 이슈"를 0 밑으로 안 내려가게
   //   계산한 뒤 합산하므로, 한 상품의 이슈가 다른 상품의 필요수량을 깎지 못함.
   let effectiveTotal = Math.max(0, totalQty - issueQty);
+  let _effReq = null; // ★ v69 — 상품별 필요(−이슈). 상품줄을 못 읽으면 null → 예전 합계 방식
   try {
     const _lines = getInvoiceBatchItemsCached_(batchId, invoice);
     if (_lines && _lines.length) {
@@ -4002,8 +4035,10 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
       _lines.forEach(l => { const k = normBarcode_(l.barcode); reqByK[k] = (reqByK[k] || 0) + (Number(l.reqQty) || 0); });
       invoiceIssues2.forEach(iss => { const k = normBarcode_(iss.barcode); issByK[k] = (issByK[k] || 0) + (Number(iss.qty) || 0); });
       let tot = 0;
-      Object.keys(reqByK).forEach(k => { tot += Math.max(0, reqByK[k] - (issByK[k] || 0)); });
+      const er = {};
+      Object.keys(reqByK).forEach(k => { er[k] = Math.max(0, reqByK[k] - (issByK[k] || 0)); tot += er[k]; });
       effectiveTotal = tot;
+      _effReq = er;
     }
   } catch (eEff) { /* 실패하면 예전 계산식 유지 */ }
   _pmMark_('i.items'); // ★ v38 측정
@@ -4073,9 +4108,13 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
     }
   }
   let scanned = 0;
-  Object.keys(scannedByKey).forEach(key => {
-    scanned += Math.max(0, scannedByKey[key]); // SKU별로 0 밑으로 안 내려가게 고정한 뒤 합산
-  });
+  if (_effReq && _inspPerSkuOn_()) {
+    scanned = _inspCovered_(_effReq, scannedByKey); // ★ v69 — 상품별로 필요수량까지만 인정(한 상품 초과가 다른 상품 부족을 가리지 못함)
+  } else {
+    Object.keys(scannedByKey).forEach(key => {
+      scanned += Math.max(0, scannedByKey[key]); // SKU별로 0 밑으로 안 내려가게 고정한 뒤 합산
+    });
+  }
 
   // ★ 2026-10-16 — 전량이 이슈로 빠진 경우(effectiveTotal=0)는 "검수 끝(이슈)"로 취급한다고 주석만 있고
   //   실제로는 어디에도 반영이 안 됐음 → 이제 완료로 판정해서 ISSUES로 기록.
