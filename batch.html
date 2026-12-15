@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v55-1214">
+<meta name="sk-build" content="v56-1214">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -2936,6 +2936,18 @@ document.addEventListener('DOMContentLoaded', function(){
         const now = p.nowMs();
         if(p.kind === 'add'){
           if(ids.indexOf(p.scanId) >= 0) return { dup: true, rows: rows };
+          // ★ 2026-12-14 v56 — 저장 순간 원본 확인(중복 통과 차단). 화면이 알던 진행 수(exp)보다 원본이 이미 크면 쓰지 않음.
+          //   계산은 서버 getScanState 와 같음(같은 인보이스·바코드·SKU 의 pass, 취소 제외, 수량 없으면 1, 0 밑으로 안 내려감).
+          if(p.guard){
+            const g = p.guard; let sd = 0;
+            rows.forEach(x => {
+              if(!Array.isArray(x) || x[9] !== 'pass' || x[10] === 'undone' || !x[8] || !x[4]) return;
+              if(String(x[8]) !== g.inv || String(x[5]) !== g.sku || g.nb(x[4]) !== g.bc) return;
+              sd += (Number(x[11]) || 1);
+            });
+            if(sd < 0) sd = 0;
+            if(sd > g.exp) return { dup: false, stale: true, serverDone: sd, rows: rows };
+          }
           if(rows.length + 1 > 6000) throw _dwErr('size');
           const row = p.row12.slice(0, 12);
           row[1] = p.scanId;
@@ -3310,6 +3322,13 @@ function dwWithTimeout_(pr, ms){
   return Promise.race([pr, new Promise((_, rej) => { t = setTimeout(() => { const e = new Error('dw_timeout'); e.fb = 'timeout'; rej(e); }, ms); })])
     .finally(() => { if(t) clearTimeout(t); });
 }
+// ★ v56 — 저장 순간 원본 확인용 값(화면이 expDone 을 붙인 pass 만). 없으면 null(예전과 같음)
+function _dwGuard_(payload){
+  if(!payload || payload.result !== 'pass' || typeof payload.expDone !== 'number' || !isFinite(payload.expDone) || payload.expDone < 0) return null;
+  const inv = String(payload.invoice || ''), bc = normBarcode(payload.barcode);
+  if(!inv || !bc) return null;
+  return { exp: payload.expDone, inv: inv, sku: String(payload.sku || ''), bc: bc, nb: normBarcode };
+}
 // 03 스캔 1건 저장 — { ok, scanId, direct? } (예전 logScan 응답과 같은 모양)
 async function dwSaveScan_(payload){
   const reason = dwReason_(payload.batchId);
@@ -3322,11 +3341,13 @@ async function dwSaveScan_(payload){
         kind: 'add', batchId: payload.batchId, invoice: payload.invoice || '', uid: _dw.uid, scanId: payload.scanId,
         docId: _docId, metaId: 's3b_' + pkClean_(payload.batchId),
         nowMs: dwNowMs_, fmt: dwFmt_,
+        guard: _dwGuard_(payload), // ★ v56
         row12: [payload.batchId, payload.scanId, '', payload.worker || '', String(payload.barcode || ''), String(payload.sku || ''),
           (typeof payload.slot === 'string' && /^[1-9]\d*$/.test(payload.slot)) ? Number(payload.slot) : (payload.slot || ''),
           payload.customer || '', payload.invoice || '', payload.result || 'pass', 'active', Number(payload.qty) || 1],
       }));
       const r = await dwWithTimeout_(txP, 10000);
+      if(r && r.stale){ _dw.failTs = []; return { ok: false, stale: true, serverDone: Number(r.serverDone) || 0, error: 'stale_scan', direct: true }; } // ★ v56 — 저장 안 함(예전 방식으로도 보내지 않음)
       dwStat_('d', Math.round(performance.now() - t0));
       _dw.failTs = [];
       dwNotify_(payload.batchId, payload.invoice || '');
@@ -3338,11 +3359,12 @@ async function dwSaveScan_(payload){
     }
   } else if(reason !== 'off' && reason !== 'standalone'){ dwStat_('f', 0, reason); }
   const res = await gasCallWithRetry('logScan', payload, 6);
-  if(res && res.ok) return res;
+  if(res && (res.ok || res.stale)) return res; // ★ v56 — 거부(stale)도 바로(경고가 늦지 않게)
   // 예전 방식도 실패 — 10초에 끊었던 직접 저장이 사실은 들어갔을 수 있음. 그 결과를 조금 더(최대 20초) 기다려 확인한 뒤에만 '저장 실패'로.
   if(txP){
     try{
-      await dwWithTimeout_(txP, 20000);
+      const r2 = await dwWithTimeout_(txP, 20000);
+      if(r2 && r2.stale) return { ok: false, stale: true, serverDone: Number(r2.serverDone) || 0, error: 'stale_scan', direct: true }; // ★ v56
       dwNotify_(payload.batchId, payload.invoice || '');
       return { ok: true, scanId: payload.scanId, direct: true };
     }catch(e){}
@@ -3468,6 +3490,7 @@ async function _gasCallWithRetryCore_(op, data, maxAttempts){
     const res = await gasCall(op, data);
     if(res && res.ok){ try{ pkNote_(op, data, res); }catch(e){} return res; }
     if(res && res.error === 'batch_deleted') return res; // ★ 2026-10-19 — 삭제된 배치는 재시도해도 소용없음
+    if(res && res.stale) return res; // ★ v56 — 화면 정보가 늦음(이미 들어간 상품): 다시 보내도 같음
     lastErr = (res && res.error) || '알 수 없는 오류';
     if(i < maxAttempts - 1) await new Promise(r => setTimeout(r, 1200 * (i + 1) + Math.floor(Math.random() * 900))); // 점점 늘려가며 재시도(+무작위 지연으로 동시 재시도 폭주 방지)
   }
@@ -5920,7 +5943,7 @@ function resetBatchFormForNewBatch(){
   state.batchId = null;
   state.slots.forEach(s => { s.assignedTo = null; });
   state.scanIndex = {};
-  state.__scanIndexBatch = null; _ownDone = {}; // ★ v55 — 배치를 떠나면 기억 지움
+  state.__scanIndexBatch = null; _ownDone = {}; _undoBusy = {}; // ★ v55 — 배치를 떠나면 기억 지움 (v56: 취소 중 표시도)
   state.clearedInvoices = new Set();
   state.movedToPackingInvoices = new Set();
   state.takenOutInvoices = new Set(); // ★ 2026-08-07
@@ -6490,6 +6513,13 @@ const OWN_DONE_HOLD_MS = 30000;
 let _ownDone = {};
 let _ownIssSig = null;
 function _ownDoneNote_(key, v, need){ try{ _ownDone[key] = { v: Number(v) || 0, n: Number(need) || 0, at: Date.now() }; }catch(e){} }
+// ★ v56 — 취소(undo)가 서버에 반영되는 중인 상품 줄(invoice|바코드|SKU) — 그동안의 재스캔은 원본 비교를 하지 않음(진행 중인 동안, 비상 해제 5분)
+let _undoBusy = {};
+function _undoBusyMark_(invoice, sku, on){ try{ Object.entries(state.scanIndex || {}).forEach(([bc, p]) => { [p, ...(p.altVariants || [])].forEach(v => { if(String(v.sku) !== String(sku)) return; (v.queue || []).forEach(q => { if(String(q.invoice) !== String(invoice)) return; const k = q.invoice + '|' + normBarcode(bc) + '|' + v.sku;
+  const o = _undoBusy[k] || (_undoBusy[k] = { n: 0, at: 0 });
+  if(on){ o.n++; o.at = Date.now(); } else { o.n = Math.max(0, o.n - 1); if(!o.n) delete _undoBusy[k]; } }); }); }); }catch(e){} }
+// 취소가 진행 중이면 true(여러 번 취소 = 횟수로 셈). 비상 해제: 5분이 지나면 끝난 것으로 봄(응답이 영영 안 오는 경우)
+function _undoBusy_(k){ const o = _undoBusy[k]; if(!o || !o.n) return false; if(Date.now() - o.at > 300000){ delete _undoBusy[k]; return false; } return true; }
 function _ownDoneForget_(invoice, sku){ try{ Object.keys(_ownDone).forEach(k => { const a = k.split('|'); if(a[0] === String(invoice) && a.slice(2).join('|') === String(sku)) delete _ownDone[k]; }); }catch(e){} }
 function applyScanState(doneMap, scans, issueMap, issues){
   // ★ v55(리뷰 반영) — 이슈 목록이 바뀌었으면(등록·취소·다른 기기) 내 스캔 보호를 모두 풀고 서버 값 그대로(이슈 취소 뒤 재스캔이 막히지 않게)
@@ -6732,9 +6762,9 @@ function _applyScanFastBoost_(){
     [primary, ...(primary.altVariants||[])].forEach(sku => {
       sku.queue.forEach(q => {
         const key = q.invoice + '|' + normBarcode(barcode) + '|' + sku.sku;
-        const boost = _scanFastDeltaCache[key];
+        const boost = Math.max(0, Number(_scanFastDeltaCache[key]) || 0); // ★ v56 — 되돌림(-)만 남은 경우(서버 1분 비움과 겹침)는 무시
         if(!boost) return;
-        q.done = Math.min(q.need, q.done + boost);
+        q.done = Math.max(0, Math.min(q.need, q.done + boost)); // ★ v56 — 되돌림(-) 보정이 0 밑으로 내리지 않게
       });
     });
   });
@@ -8408,11 +8438,15 @@ function renderAllTargets(sku, pending, code){
 
   const results = pending.map(q => {
     const qty = q.need - q.done;
+    // ★ v56 — 이 화면이 알던 진행 수(저장 순간 원본과 비교). 단, 같은 인보이스가 이 상품 줄에 2번 이상 있거나(같은 인보이스 파일 2개 유지)
+    //   방금 이 상품을 취소(undo)해서 서버 취소가 아직 끝나지 않았으면 비교하지 않음(예전과 같음 — 정상 스캔을 잘못 막지 않게).
+    const _ek = q.invoice + '|' + normBarcode(code) + '|' + sku.sku;
+    const _exp = (sku.queue.filter(x => x.invoice === q.invoice).length > 1 || _undoBusy_(_ek)) ? null : q.done;
     q.done = q.need;
     _ownDoneNote_(q.invoice + '|' + normBarcode(code) + '|' + sku.sku, q.done, q.need); // ★ v55 — 방금 내가 채운 값(60초 동안 옛 응답이 되돌리지 못하게)
     _lastTrustedScanDataAt = Date.now(); // ★ 2026-09-23 — 방금 이 기기가 직접 만든 최신 진행률(낙관적 갱신)
     _lastOwnScanAt = Date.now(); // ★ v54
-    logScan({barcode:code, sku:sku.sku, customer:q.customer, slot:q.slot, invoice:q.invoice, status:'pass', qty:qty});
+    logScan({barcode:code, sku:sku.sku, customer:q.customer, slot:q.slot, invoice:q.invoice, status:'pass', qty:qty, expDone:_exp, _ek:_ek});
     // ★ 2026-09-24 신규(Board 실시간 반영) — Board(TV) 화면의 해당 슬롯 숫자가
     // 최대 1분까지 안 기다리고 바로 올라가도록, Apps Script/Sheets를 거치지 않는
     // 별도 채널(Firestore 직접 증분)로 흘려보냄. 실패해도 위 logScan(진짜 저장)에는
@@ -9082,6 +9116,7 @@ function logScan(entry){
       sku: entry.sku, slot: entry.slot, customer: entry.customer,
       invoice: entry.invoice, result: entry.status, qty: entry.qty || 1,
     };
+    if(entry.status === 'pass' && typeof entry.expDone === 'number' && isFinite(entry.expDone)) _payload.expDone = entry.expDone; // ★ v56
     // ★ v44 — 직접 저장이 켜져 있으면 스캔 번호를 화면이 만들고 Firestore 에 바로 저장(실패하면 같은 번호로 예전 logScan).
     //   꺼져 있으면 예전과 똑같이 logScan(번호는 서버가 만듦).
     let _p;
@@ -9090,6 +9125,7 @@ function logScan(entry){
     else _p = gasCallWithRetry('logScan', _payload, 6);
     entry._save = _p;
     _p.then(res => {
+      if(res && !res.ok && res.stale){ _staleScanFix_(entry, res.serverDone); return; } // ★ v56 — 이미 들어간 상품: 저장 안 됨 → '넣지 마세요'
       if(res.ok){
         entry.scanId = res.scanId;
         if(res.direct || entry._undone){ entry._dwDirect = !!res.direct; return; } // 저장 직후 취소가 눌렸으면 취소 뒤에 조회 // ★ v44 — 직접 저장: 최신 상태 조회는 서버 알림(캐시 비움)이 끝난 뒤(dwFlushNotify_)
@@ -9109,6 +9145,55 @@ function logScan(entry){
       }
     });
   }
+}
+
+// ★ 2026-12-14 v56 — 저장 순간 원본 확인에서 거부된 스캔(이 화면 정보가 늦어 이미 들어간 상품을 다시 통과시킨 경우).
+//   [사고 12-14·9-28~] 화면 진행 수가 0(또는 낮게)으로 보일 때 같은 상품을 다시 스캔하면 pass 로 한 번 더 저장되던 것.
+//   저장은 되지 않았음 → 화면 진행 수를 원본 값으로 맞추고, 그 슬롯에 넣지 말라고 크게 알림(재스캔하면 남은 수량만 정확히 나옴).
+function _staleScanFix_(entry, serverDone){
+  try{
+    // ★ v56(리뷰) — 이 스캔으로 미리 보낸 기기 간 빠른 반영(+수량)을 되돌림(다른 기기·이 기기가 '다 찼다'로 잘못 보지 않게. 1분마다 서버가 어차피 비움).
+    //   TV 현황판 쪽(board_scanFast)은 되돌리지 않음 — 표시만 최대 1분 높게 보이고 정본 값이 덮음(현황판 코드는 바꾸지 않음).
+    try{ if(entry.qty > 0 && entry._ek && window._pushScanFastDelta) window._pushScanFastDelta(entry._b || state.batchId, entry._ek, -entry.qty); }catch(eF){}
+    const sd = Math.max(0, Number(serverDone) || 0);
+    entry.status = 'over'; entry.stale = true; entry.scanId = null;
+    _ownDoneForget_(entry.invoice, entry.sku);
+    const nb = normBarcode(entry.barcode);
+    let qFound = null;
+    Object.entries(state.scanIndex || {}).forEach(([bc, p]) => {
+      if(normBarcode(bc) !== nb) return;
+      [p, ...(p.altVariants || [])].forEach(v => {
+        if(v.sku !== entry.sku) return;
+        (v.queue || []).forEach(q => { if(q.invoice === entry.invoice){ q.done = Math.min(q.need, sd); qFound = q; } });
+      });
+    });
+    // 지금 화면에 이 스캔 결과가 떠 있으면 해당 슬롯 카드를 빨갛게 '넣지 마세요'로
+    try{
+      const ctx = _lastScanCtx;
+      if(ctx && ctx.sku && ctx.sku.sku === entry.sku && normBarcode(ctx.barcode) === nb && Array.isArray(ctx.results)){
+        ctx.results.forEach((r, idx) => {
+          if(r.invoice !== entry.invoice) return;
+          const card = document.getElementById('targetCard-' + idx);
+          if(card){ card.style.background = '#7a0000'; card.style.borderColor = '#ff4d4d'; card.style.color = '#fff'; card.onclick = null; }
+          const lb = document.getElementById('targetQtyLabel-' + idx); if(lb) lb.textContent = '넣지 마세요';
+          const qe = document.getElementById('targetQty-' + idx); if(qe) qe.style.opacity = '0.6';
+        });
+      }
+    }catch(eC){}
+    const slot = entry.slot != null && entry.slot !== '' ? String(entry.slot).padStart(2, '0') : '-';
+    const left = qFound ? Math.max(0, qFound.need - qFound.done) : null;
+    showSaveFailureBanner(
+      `⛔ 넣지 마세요 — 슬롯 ${slot} · ${entry.customer || entry.invoice || ''} (DO NOT PUT)`,
+      `${entry.sku || ''} · 이 슬롯에는 이미 ${sd}개가 들어가 있습니다(이 화면 정보가 늦었음 — 저장하지 않았습니다). 방금 ${entry.qty || 0}개는 넣지 마세요. 이미 넣었다면 빼 주세요.` +
+        (left === null ? ' 다시 스캔하면 정확한 수량이 나옵니다.' : left > 0 ? ` 남은 ${left}개는 다시 스캔하면 정확한 수량이 나옵니다.` : ' 이 슬롯은 이미 다 채워졌습니다.')
+    );
+    // 기록용(진행 수에는 안 셈 — 예전 중복 스캔과 같은 모양)
+    logScan({barcode: entry.barcode, sku: entry.sku, customer: null, slot: null, status: 'over'});
+    if(document.getElementById('v-slots') && document.getElementById('v-slots').classList.contains('active')) renderSlots();
+    if(document.getElementById('v-log') && document.getElementById('v-log').classList.contains('active')) renderFullLog();
+    renderRecentScans(); updateScanStats();
+    pollScanState();
+  }catch(e){ console.error('[v56] stale 처리 실패', e); }
 }
 
 function updateScanStats(){
@@ -9519,8 +9604,10 @@ function renderFullLog(){
       scan._undone = true;
       renderFullLog(); renderSlots(); renderRecentScans(); updateScanStats();
       if(GAS_READY && scanId){
+        _undoBusyMark_(scan.invoice, scan.sku, true); // ★ v56
         // ★ v44 — 저장이 끝난 뒤에 취소(저장 전에 취소가 먼저 가면 취소는 헛돌고 스캔이 남을 수 있음). 저장이 실패했으면 서버에는 없으므로 화면에서만 지움.
         (async () => {
+          try{
           let r0 = { ok: true };
           if(scan._save){ try{ r0 = await scan._save; }catch(e){ r0 = { ok: false }; } }
           if(!r0 || !r0.ok) return;
@@ -9529,6 +9616,7 @@ function renderFullLog(){
           if(_dwMine_()) ru = await dwUndoScan_(Object.assign({}, scan, { scanId: sid }));
           else ru = await gasCall('undoScan', { scanId: sid });
           if(!(ru && ru.direct)) pollScanState();
+          }finally{ setTimeout(() => _undoBusyMark_(scan.invoice, scan.sku, false), 3000); } // 서버 반영 뒤 3초 여유
         })();
       }
       toast('스캔 취소', 'success');
