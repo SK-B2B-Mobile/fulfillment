@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v56-1214">
+<meta name="sk-build" content="v57-1217">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -235,6 +235,14 @@ nav button.tab-pack.active{border-bottom-color:var(--purple);}
 
 /* Main */
 main{padding:24px; max-width:1400px; margin:0 auto; width:100%;}
+/* ★ 2026-12-17 v57 — 스캔 디바이스(좁은 화면)만: 화면 틀(main)이 내용 폭만큼 늘어나지 않게.
+   [현장] IN00503608 2차 검증에서 176자 상품명(KDHS04-HSET)을 스캔하면 '마지막 스캔' 카드가 …로 잘리지 않고
+   화면 폭을 393px → 1196px 로 밀어서, 휴대폰 크롬이 화면 전체를 약 1/3 로 축소(다음 스캔 뒤에도 그대로).
+   [원인] .app 은 grid — 그 칸(main)의 기본 최소 폭이 '내용 폭'이라 한 줄 말줄임(nowrap) 글자 길이만큼 넓어짐.
+   [수정] 좁은 화면에서만 main 최소 폭 0 → 이름은 카드 안에서 …로 잘림. 03/04/05/단독2차/Scan Log 모두 해당. 넓은 화면(PC)은 그대로. */
+@media (max-width:820px){ .app>main{min-width:0;} }
+/* ★ v57(독립 검토) — 위 수정으로 화면 틀이 더 넓어지지 않으므로, 폭이 큰 단독 오더 목록(01-S, 약 700px)은 목록 칸 안에서 옆으로 밀어 보게 함(머리줄·행이 함께 움직임). */
+@media (max-width:820px){ #standaloneOrdersPanel{overflow-x:auto;} #standaloneOrdersPanel .so-list-head, #standaloneOrdersPanel .so-list-body{min-width:720px;} }
 .view{display:none; animation:fadeIn 0.2s ease-out;}
 .view.active{display:block;}
 @keyframes fadeIn{from{opacity:0; transform:translateY(4px);} to{opacity:1; transform:none;}}
