@@ -501,9 +501,16 @@ body > .topbar{flex:0 0 auto;}
   .tb-progress-outer{width:clamp(150px,calc(var(--vw1, 1vw) * 14.5),280px); margin-left:auto;}
   .tb-clock{font-size:clamp(22px,calc(var(--vw1, 1vw) * 1.9),30px); min-width:0;}
 }
+/* ★ 2026-12-18 — 시즌 애니메이션 칸(사장님 요청: 맨 위 줄 '지난 배치' 버튼과 '완료 슬롯' 사이 빈 공간).
+   남는 폭만 씀(flex-basis 0) → 버튼·숫자·시계를 밀거나 줄 바꿈을 만들지 않음. 그림은 칸 안에 절대 위치라 맨 위 줄 높이도 그대로.
+   160px 보다 좁으면 스스로 숨음. 끄기: 주소 끝 ?fx=0  /  테마 미리보기: ?fx=christmas 등. 데이터·폴링과 무관. */
+.season-fx{flex:1 1 0; min-width:0; align-self:stretch; position:relative; margin:-12px -10px -12px -14px; border-radius:12px; overflow:hidden; pointer-events:none;}
+/* ↑ 좌우 바깥 여백 합계 -24px = 맨 위 줄 칸 사이 간격(column-gap 24px) 하나만큼 되돌림 → 이 칸이 있어도 줄 바꿈 시점·맨 위 줄 높이가 예전과 똑같음(검토 반영) */
+.sfx-greet{position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font:italic 700 22px Georgia,'Times New Roman',serif; letter-spacing:.02em; color:#ffe9b0; text-shadow:0 0 14px rgba(255,190,80,.55),0 1px 2px rgba(0,0,0,.6); white-space:nowrap; opacity:0; pointer-events:none;}
 </style>
 <script>
-/* ★ 2026-12-08 v12c — 흔들림·반짝임 방지: 화면 구성이 같으면 배율 유지, 카드 크기 애니메이션 제거, 반복 빛 박자 유지. 기준: v12b.
+/* ★ 2026-12-18 v13 — 맨 위 줄 빈 공간에 시즌 애니메이션(SeasonFx) 추가. 기존 부분은 한 글자도 바꾸지 않음(추가만). 끄기: ?fx=0. 기준: v12c.
+ * ★ 2026-12-08 v12c — 흔들림·반짝임 방지: 화면 구성이 같으면 배율 유지, 카드 크기 애니메이션 제거, 반복 빛 박자 유지. 기준: v12b.
  * ★ 2026-12-07 v12b — 자동 스크롤 기능 제거(스크롤바가 저절로 내려가던 현상). 기준: v12a.
  * ★ 2026-12-07 v12a — 스크롤할 때 맨 아래 여백을 200px → 60px 로 줄임. 기준: v12.
  * ★ 2026-12-07 v12 — ① 빈 줄 접기(마지막으로 쓴 슬롯 줄까지만) ② 공간이 남으면 화면을 채울 때까지 확대(최대 1.8배). 기준: v11.
@@ -631,6 +638,7 @@ body > .topbar{flex:0 0 auto;}
       </div>
     </div>
   </div>
+  <div class="season-fx" id="seasonFx" aria-hidden="true"></div><!-- ★ 2026-12-18 시즌 애니메이션 칸 -->
   <div class="tb-right">
     <div class="tb-stat">
       <div class="tb-stat-label">완료 슬롯</div>
@@ -3556,6 +3564,444 @@ document.getElementById('btnBackToLive').onclick = backToLiveNow;
   const refit = () => { clearTimeout(_t); _t = setTimeout(() => { try { const b = document.getElementById('board'); if(b) fitMetaRows_(b.querySelectorAll('.card-metarow.mr-grid'), 12); } catch(e){} }, 120); };
   window.addEventListener('resize', refit);
   try { if(document.fonts && document.fonts.ready) document.fonts.ready.then(refit); } catch(e){}
+})();
+</script>
+<script>
+/* ★ 2026-12-18 시즌 애니메이션(SeasonFx) — 맨 위 줄 빈 공간. 현황판 데이터·폴링·자동 맞춤과 완전히 분리.
+ *   어떤 오류가 나도 애니메이션 칸만 숨기고 현황판은 그대로. 끄기: ?fx=0 (또는 localStorage 'sk_fx_off'='1'). 미리보기: ?fx=테마이름 */
+/* ★ SeasonFx — 현황판(board.html) 맨 위 줄 빈 공간의 시즌 애니메이션 (그림은 모두 코드로 직접 그림 — 외부 이미지·글꼴·네트워크 없음)
+ *   날짜(LA 시간)에 맞춰 자동으로 테마 선택. 데이터·폴링·다른 화면 동작과 완전히 분리(오류가 나면 조용히 꺼짐).
+ *   부담 줄이기: 초당 30장까지만 그림 · 화면이 안 보이면 멈춤 · 칸이 너무 좁으면(160px 미만) 숨김 · 느린 기기면 입자 수를 줄이고, 그래도 느리면 끔.
+ *   끄기: 주소 뒤 ?fx=0  /  특정 테마 미리보기: ?fx=christmas 등 */
+(function () {
+  'use strict';
+  var TAU = Math.PI * 2;
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function pick(a) { return a[(Math.random() * a.length) | 0]; }
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+  // ───────── 날짜 → 테마 ─────────
+  function laDate(d) {
+    var x = d || new Date();
+    try {
+      var parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', year: 'numeric', month: 'numeric', day: 'numeric' }).formatToParts(x), o = {};
+      for (var i = 0; i < parts.length; i++) o[parts[i].type] = +parts[i].value;
+      if (o.month >= 1 && o.month <= 12 && o.day >= 1 && o.day <= 31 && o.year > 2000) return { m: o.month, d: o.day, y: o.year };
+    } catch (e) { }
+    return { m: x.getMonth() + 1, d: x.getDate(), y: x.getFullYear() }; // 못 읽으면 이 기기 날짜
+  }
+  // 추석(음력 8/15) 양력 날짜 — 해마다 다름(10월인 해도 있음). 표에 없는 해는 9월 전체.
+  var CHUSEOK = { 2026: [9, 25], 2027: [9, 15], 2028: [10, 3], 2029: [9, 22], 2030: [9, 12], 2031: [10, 1], 2032: [9, 19], 2033: [9, 8], 2034: [9, 27], 2035: [9, 16] };
+  function themeFor(date) {
+    var t = laDate(date), m = t.m, d = t.d;
+    if (m === 12) return d <= 26 ? 'christmas' : 'newyear';
+    if (m === 1) return d <= 3 ? 'newyear' : 'winter';
+    if (m === 2) return d <= 14 ? 'valentine' : 'spring';
+    if (m === 3) return d <= 17 ? 'stpatrick' : 'spring';
+    if (m === 4) return 'blossom';
+    if (m === 5) return 'flowers';
+    if (m === 6) return 'summer';
+    if (m === 7) return d <= 7 ? 'july4' : 'beach';
+    if (m === 8) return 'beach';
+    var cs = CHUSEOK[t.y];
+    if (cs) { // 추석 2주 전 ~ 추석 3일 뒤
+      var dn = Date.UTC(t.y, m - 1, d), c0 = Date.UTC(t.y, cs[0] - 1, cs[1]);
+      if (dn >= c0 - 14 * 864e5 && dn <= c0 + 3 * 864e5) return 'chuseok';
+      if (m === 9) return dn < c0 ? 'summer' : 'chuseok'; // 9월: 추석 전은 늦여름, 뒤는 가을 달빛 그대로
+    } else if (m === 9) return 'chuseok';
+    if (m === 10) return 'halloween';
+    if (m === 11) return 'thanksgiving';
+    return 'winter';
+  }
+  function greetingFor(k, date) {
+    var t = laDate(date);
+    var ny = (t.m === 12) ? t.y + 1 : t.y;
+    return ({
+      christmas: 'Merry Christmas', newyear: 'Happy New Year ' + ny, winter: 'Stay Warm', valentine: "Happy Valentine's Day",
+      spring: 'Hello Spring', stpatrick: "Happy St. Patrick's Day", blossom: 'Spring Blossoms', flowers: 'Happy May',
+      summer: 'Hello Summer', july4: 'Happy 4th of July', beach: 'Summer Time', chuseok: 'Happy Chuseok · 풍성한 한가위',
+      halloween: 'Happy Halloween', thanksgiving: 'Happy Thanksgiving'
+    })[k] || '';
+  }
+
+  // ───────── 공통 그림 도구 ─────────
+  function heart(g, x, y, s) {
+    g.beginPath(); g.moveTo(x, y + s * 0.3);
+    g.bezierCurveTo(x, y, x - s * 0.5, y, x - s * 0.5, y + s * 0.3);
+    g.bezierCurveTo(x - s * 0.5, y + s * 0.6, x, y + s * 0.8, x, y + s);
+    g.bezierCurveTo(x, y + s * 0.8, x + s * 0.5, y + s * 0.6, x + s * 0.5, y + s * 0.3);
+    g.bezierCurveTo(x + s * 0.5, y, x, y, x, y + s * 0.3); g.closePath();
+  }
+  function glowCircle(g, x, y, r, color, alpha) {
+    var gr = g.createRadialGradient(x, y, 0, x, y, r);
+    gr.addColorStop(0, color); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    g.globalAlpha = alpha; g.fillStyle = gr; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); g.globalAlpha = 1;
+  }
+  function star(g, x, y, r, n) {
+    g.beginPath();
+    for (var i = 0; i < n * 2; i++) { var a = i * Math.PI / n - Math.PI / 2, rr = i % 2 ? r * 0.45 : r; g.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+    g.closePath();
+  }
+
+  // ───────── 입자 ─────────
+  function Field(kind, n, W, H) { this.kind = kind; this.p = []; for (var i = 0; i < n; i++) this.p.push(this.spawn(W, H, true)); }
+  Field.prototype.spawn = function (W, H, anywhere) {
+    var k = this.kind, o = { x: rnd(0, W), y: anywhere ? rnd(0, H) : -10, r: rnd(0, TAU), vr: rnd(-1.2, 1.2), ph: rnd(0, TAU) };
+    if (k === 'snow') { o.s = rnd(1, 2.8); o.vy = rnd(10, 26) * (o.s / 2); o.vx = rnd(-6, 6); o.a = rnd(0.45, 0.95); }
+    else if (k === 'petal') { o.s = rnd(3, 6); o.vy = rnd(12, 24); o.vx = rnd(8, 22); o.c = pick(['#ffc1d6', '#ffd6e4', '#ffb3cc', '#fff0f5']); }
+    else if (k === 'leaf') { o.s = rnd(5, 9); o.vy = rnd(12, 22); o.vx = rnd(-8, 8); o.c = pick(['#e0662a', '#c8442b', '#f0a63a', '#d9822b', '#a83a2a']); }
+    else if (k === 'heart') { o.y = anywhere ? rnd(0, H) : H + 10; o.s = rnd(6, 12); o.vy = -rnd(10, 22); o.vx = rnd(-5, 5); o.c = pick(['#ff5c8a', '#ff8fab', '#ff3d6e', '#ffb3c6']); }
+    else if (k === 'clover') { o.s = rnd(5, 9); o.vy = rnd(10, 18); o.vx = rnd(-6, 6); o.c = pick(['#2fb34a', '#46c25b', '#1f9a3c']); }
+    else if (k === 'spark') { o.s = rnd(0.6, 1.6); o.a = rnd(0.2, 0.9); o.vy = 0; o.vx = 0; }
+    return o;
+  };
+  Field.prototype.step = function (g, dt, W, H, t, wind) {
+    var k = this.kind;
+    for (var i = 0; i < this.p.length; i++) {
+      var o = this.p[i];
+      if (k !== 'spark') {
+        o.x += (o.vx + Math.sin(t * 0.8 + o.ph) * 8 + (wind || 0)) * dt; o.y += o.vy * dt; o.r += o.vr * dt;
+        if ((o.vy > 0 && o.y > H + 12) || (o.vy < 0 && o.y < -14) || o.x < -20 || o.x > W + 20) { this.p[i] = this.spawn(W, H, false); if (o.vy > 0) this.p[i].x = rnd(-10, W); continue; }
+      }
+      g.save();
+      if (k === 'snow') { g.globalAlpha = o.a; g.fillStyle = '#fff'; g.beginPath(); g.arc(o.x, o.y, o.s, 0, TAU); g.fill(); }
+      else if (k === 'petal') { g.translate(o.x, o.y); g.rotate(o.r); g.scale(1, 0.55 + 0.35 * Math.sin(t * 3 + o.ph)); g.fillStyle = o.c; g.globalAlpha = 0.9; g.beginPath(); g.ellipse(0, 0, o.s, o.s * 0.6, 0, 0, TAU); g.fill(); }
+      else if (k === 'leaf') { g.translate(o.x, o.y); g.rotate(o.r); g.scale(0.6 + 0.4 * Math.sin(t * 2.2 + o.ph), 1); g.fillStyle = o.c; g.globalAlpha = 0.92; mapleLeaf(g, o.s); }
+      else if (k === 'heart') { g.globalAlpha = clamp(o.y / H, 0.15, 0.85); g.fillStyle = o.c; heart(g, o.x, o.y, o.s); g.fill(); }
+      else if (k === 'clover') { g.translate(o.x, o.y); g.rotate(o.r); g.fillStyle = o.c; g.globalAlpha = 0.9; for (var j = 0; j < 3; j++) { g.save(); g.rotate(j * TAU / 3); heart(g, 0, -o.s * 0.95, o.s * 0.95); g.fill(); g.restore(); } g.strokeStyle = o.c; g.lineWidth = 1.2; g.beginPath(); g.moveTo(0, 0); g.quadraticCurveTo(o.s * 0.3, o.s * 0.6, o.s * 0.1, o.s * 1.1); g.stroke(); }
+      else if (k === 'spark') { g.globalAlpha = o.a * (0.5 + 0.5 * Math.sin(t * 2.5 + o.ph)); g.fillStyle = '#fff'; g.beginPath(); g.arc(o.x, o.y, o.s, 0, TAU); g.fill(); }
+      g.restore();
+    }
+  };
+  function mapleLeaf(g, s) {
+    g.beginPath();
+    var pts = [[0, -1], [0.18, -0.55], [0.55, -0.7], [0.42, -0.3], [0.85, -0.15], [0.45, 0.05], [0.55, 0.4], [0.12, 0.25], [0.05, 0.75], [-0.05, 0.75], [-0.12, 0.25], [-0.55, 0.4], [-0.45, 0.05], [-0.85, -0.15], [-0.42, -0.3], [-0.55, -0.7], [-0.18, -0.55]];
+    for (var i = 0; i < pts.length; i++) g.lineTo(pts[i][0] * s, pts[i][1] * s);
+    g.closePath(); g.fill();
+  }
+
+  // ───────── 불꽃놀이 ─────────
+  function Fireworks(palette) { this.rk = []; this.sp = []; this.next = 0.3; this.pal = palette; }
+  Fireworks.prototype.step = function (g, dt, W, H, t, density) {
+    this.next -= dt;
+    if (this.next <= 0) { this.next = rnd(0.7, 1.6) / density; this.rk.push({ x: rnd(W * 0.08, W * 0.92), y: H + 4, vy: -rnd(H * 1.1, H * 1.6), ty: rnd(H * 0.18, H * 0.5), c: pick(this.pal) }); }
+    for (var i = this.rk.length - 1; i >= 0; i--) {
+      var r = this.rk[i]; r.y += r.vy * dt;
+      g.fillStyle = r.c; g.globalAlpha = 0.9; g.fillRect(r.x - 0.8, r.y, 1.6, 5);
+      if (r.y <= r.ty) {
+        var n = 26 + ((Math.random() * 10) | 0), sp = rnd(H * 0.55, H * 0.85);
+        for (var j = 0; j < n; j++) { var a = j * TAU / n + rnd(-0.08, 0.08); this.sp.push({ x: r.x, y: r.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 1, c: Math.random() < 0.25 ? '#fff' : r.c }); }
+        this.rk.splice(i, 1);
+      }
+    }
+    for (var k = this.sp.length - 1; k >= 0; k--) {
+      var s = this.sp[k]; s.vx *= 0.96; s.vy = s.vy * 0.96 + H * 0.5 * dt; s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt * 0.85;
+      if (s.life <= 0) { this.sp.splice(k, 1); continue; }
+      g.globalAlpha = s.life; g.fillStyle = s.c; g.beginPath(); g.arc(s.x, s.y, 1.3, 0, TAU); g.fill();
+    }
+    g.globalAlpha = 1;
+  };
+
+  // ───────── 지나가는 주인공(산타·칠면조·토끼·유령) ─────────
+  function Traveler(kind, every) { this.kind = kind; this.every = every; this.t0 = rnd(2, 5); this.x = null; }
+  Traveler.prototype.step = function (g, dt, W, H, t) {
+    if (this.x === null) { this.t0 -= dt; if (this.t0 > 0) return; this.x = this.kind === 'turkey' || this.kind === 'bunny' ? W + 60 : -170; this.dir = this.x > 0 ? -1 : 1; }
+    var speed = { santa: 70, turkey: 26, bunny: 55, ghost: 30 }[this.kind] || 50;
+    this.x += this.dir * speed * dt;
+    var x = this.x;
+    g.save();
+    if (this.kind === 'santa') drawSanta(g, x, H * 0.42 + Math.sin(t * 2.2) * H * 0.08, Math.min(1, H / 70), t);
+    else if (this.kind === 'turkey') drawTurkey(g, x, H - 4, Math.min(1, H / 70), t);
+    else if (this.kind === 'bunny') { var hop = Math.abs(Math.sin(t * 5)); drawBunny(g, x, H - 4 - hop * H * 0.22, Math.min(1, H / 70)); }
+    else if (this.kind === 'ghost') drawGhost(g, x, H * 0.45 + Math.sin(t * 1.6) * H * 0.12, Math.min(1, H / 70), t);
+    g.restore();
+    if ((this.dir > 0 && x > W + 180) || (this.dir < 0 && x < -80)) { this.x = null; this.t0 = this.every * rnd(0.8, 1.2); }
+  };
+
+  function drawSanta(g, x, y, s, t) {
+    g.translate(x, y); g.scale(s, s);
+    // 반짝이 꼬리
+    for (var i = 0; i < 10; i++) { g.globalAlpha = 0.5 - i * 0.045; g.fillStyle = '#ffe9a8'; g.beginPath(); g.arc(-62 - i * 9, 6 + Math.sin(t * 6 + i) * 2, 1.6 - i * 0.1, 0, TAU); g.fill(); }
+    g.globalAlpha = 1;
+    // 썰매
+    g.fillStyle = '#c62828'; g.beginPath(); g.moveTo(-50, -2); g.lineTo(-18, -2); g.quadraticCurveTo(-14, 10, -24, 12); g.lineTo(-52, 12); g.quadraticCurveTo(-58, 4, -50, -2); g.fill();
+    g.strokeStyle = '#f2c14e'; g.lineWidth = 1.8; g.beginPath(); g.moveTo(-58, 16); g.lineTo(-20, 16); g.quadraticCurveTo(-12, 16, -12, 9); g.stroke();
+    g.beginPath(); g.moveTo(-48, 12); g.lineTo(-48, 16); g.moveTo(-28, 12); g.lineTo(-28, 16); g.stroke();
+    // 선물 자루
+    g.fillStyle = '#8d6e3f'; g.beginPath(); g.ellipse(-46, -6, 7, 8, -0.2, 0, TAU); g.fill();
+    // 산타
+    g.fillStyle = '#d32f2f'; g.beginPath(); g.ellipse(-32, -6, 8, 9, 0, 0, TAU); g.fill();
+    g.fillStyle = '#f5d0b0'; g.beginPath(); g.arc(-30, -18, 4.6, 0, TAU); g.fill();
+    g.fillStyle = '#fff'; g.beginPath(); g.ellipse(-29, -14, 4.2, 3.6, 0, 0, TAU); g.fill();
+    g.fillStyle = '#d32f2f'; g.beginPath(); g.moveTo(-35, -21); g.lineTo(-25, -21); g.lineTo(-36, -30); g.closePath(); g.fill();
+    g.fillStyle = '#fff'; g.fillRect(-35.5, -22.5, 11, 2.6); g.beginPath(); g.arc(-36.5, -30, 1.8, 0, TAU); g.fill();
+    // 고삐
+    g.strokeStyle = 'rgba(240,210,150,.8)'; g.lineWidth = 0.9; g.beginPath(); g.moveTo(-26, -6); g.quadraticCurveTo(-6, -2, 10, -4); g.stroke();
+    // 사슴 3마리
+    for (var k = 0; k < 3; k++) drawReindeer(g, -2 + k * 24, -4 + Math.sin(t * 4 + k) * 1.5, t + k * 0.6, k === 2);
+    g.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  function drawReindeer(g, x, y, t, lead) {
+    var leg = Math.sin(t * 8) * 4;
+    g.save(); g.translate(x, y);
+    g.strokeStyle = '#6d4c33'; g.lineWidth = 1.6; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(-6, 3); g.lineTo(-8 - leg, 10); g.moveTo(-3, 3); g.lineTo(-2 + leg, 10); g.moveTo(5, 3); g.lineTo(3 - leg, 10); g.moveTo(8, 3); g.lineTo(10 + leg, 10); g.stroke();
+    g.fillStyle = '#8b5e3c'; g.beginPath(); g.ellipse(1, 0, 10, 4.6, 0, 0, TAU); g.fill();
+    g.beginPath(); g.moveTo(8, -2); g.lineTo(12, -8); g.lineTo(15, -7); g.lineTo(12, 0); g.fill();
+    g.beginPath(); g.ellipse(15.5, -8.5, 3.6, 2.6, 0.3, 0, TAU); g.fill();
+    g.strokeStyle = '#c9a26b'; g.lineWidth = 1.1; g.beginPath(); g.moveTo(14, -11); g.lineTo(12, -16); g.moveTo(13, -14); g.lineTo(10, -15); g.moveTo(16, -11); g.lineTo(18, -16); g.moveTo(17.3, -14); g.lineTo(20, -15); g.stroke();
+    if (lead) { glowCircle(g, 19, -7.5, 5, 'rgba(255,60,60,.9)', 0.7 + 0.3 * Math.sin(t * 5)); g.fillStyle = '#ff3b3b'; g.beginPath(); g.arc(19, -7.5, 1.6, 0, TAU); g.fill(); }
+    else { g.fillStyle = '#3b2a1e'; g.beginPath(); g.arc(19, -7.5, 1.1, 0, TAU); g.fill(); }
+    g.restore();
+  }
+  function drawTurkey(g, x, y, s, t) {
+    g.translate(x, y); g.scale(s, s);
+    var step = Math.sin(t * 6);
+    var fan = ['#7b3f1d', '#a0522d', '#d2691e', '#e8a33d', '#c0392b'];
+    for (var i = 0; i < 7; i++) { var a = -Math.PI * 0.95 + i * (Math.PI * 0.75 / 6); g.fillStyle = fan[i % fan.length]; g.beginPath(); g.ellipse(8 + Math.cos(a) * 11, -22 + Math.sin(a) * 11, 5, 11, a + Math.PI / 2, 0, TAU); g.fill(); }
+    g.strokeStyle = '#d9a03f'; g.lineWidth = 1.6; g.beginPath(); g.moveTo(0, -8); g.lineTo(-2 + step * 3, 0); g.moveTo(5, -8); g.lineTo(6 - step * 3, 0); g.stroke();
+    g.fillStyle = '#6b3a1f'; g.beginPath(); g.ellipse(3, -15, 10, 9, 0, 0, TAU); g.fill();
+    g.beginPath(); g.ellipse(-6, -26 + Math.sin(t * 6) * 0.8, 3.6, 4, 0, 0, TAU); g.fill();
+    g.fillStyle = '#e8a33d'; g.beginPath(); g.moveTo(-9.5, -27); g.lineTo(-13, -26); g.lineTo(-9.5, -25); g.fill();
+    g.fillStyle = '#d63031'; g.beginPath(); g.ellipse(-10, -23, 1.3, 2.6, 0, 0, TAU); g.fill();
+    g.fillStyle = '#fff'; g.beginPath(); g.arc(-7, -27.5, 1, 0, TAU); g.fill();
+    g.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  function drawBunny(g, x, y, s) {
+    g.translate(x, y); g.scale(s, s);
+    g.fillStyle = '#f5f0eb';
+    g.beginPath(); g.ellipse(0, -8, 9, 7, 0, 0, TAU); g.fill();
+    g.beginPath(); g.arc(-8, -14, 5, 0, TAU); g.fill();
+    g.beginPath(); g.ellipse(-9, -23, 1.8, 6, -0.2, 0, TAU); g.fill(); g.beginPath(); g.ellipse(-6, -23, 1.8, 6, 0.15, 0, TAU); g.fill();
+    g.fillStyle = '#f7b6c8'; g.beginPath(); g.ellipse(-9, -23, 0.8, 4, -0.2, 0, TAU); g.fill();
+    g.fillStyle = '#fff'; g.beginPath(); g.arc(9, -9, 3, 0, TAU); g.fill();
+    g.fillStyle = '#333'; g.beginPath(); g.arc(-10, -15, 0.9, 0, TAU); g.fill();
+    g.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  function drawGhost(g, x, y, s, t) {
+    g.translate(x, y); g.scale(s, s);
+    g.globalAlpha = 0.85; g.fillStyle = '#f4f6ff';
+    g.beginPath(); g.arc(0, -6, 11, Math.PI, 0); g.lineTo(11, 10);
+    for (var i = 0; i < 4; i++) { var xx = 11 - (i + 1) * 5.5; g.quadraticCurveTo(xx + 2.75, 10 + (i % 2 ? -4 : 4) + Math.sin(t * 6 + i) * 1.5, xx, 10); }
+    g.closePath(); g.fill();
+    g.globalAlpha = 1; g.fillStyle = '#22263a'; g.beginPath(); g.ellipse(-4, -7, 1.8, 2.6, 0, 0, TAU); g.ellipse(4, -7, 1.8, 2.6, 0, 0, TAU); g.fill();
+    g.beginPath(); g.ellipse(0, -1, 2, 2.6 + Math.sin(t * 3) * 0.6, 0, 0, TAU); g.fill();
+    g.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
+  // ───────── 배경 장식(고정 + 약간의 움직임) ─────────
+  function lights(g, W, H, t) { // 크리스마스 전구 줄
+    g.strokeStyle = 'rgba(120,140,110,.55)'; g.lineWidth = 1.2; g.beginPath();
+    var n = Math.max(6, Math.floor(W / 46)), seg = W / n;
+    for (var i = 0; i <= n; i++) { var x0 = i * seg; if (i === 0) g.moveTo(0, 2); else g.quadraticCurveTo(x0 - seg / 2, 12, x0, 2); }
+    g.stroke();
+    var cols = ['#ff4d4d', '#ffd24d', '#4dd2ff', '#6cff6c', '#ff7ae0'];
+    for (var j = 0; j < n; j++) {
+      var bx = j * seg + seg / 2, by = 8.5, c = cols[j % cols.length], on = 0.55 + 0.45 * Math.sin(t * 2.4 + j * 1.3);
+      glowCircle(g, bx, by + 4, 9, c, on * 0.55);
+      g.fillStyle = c; g.globalAlpha = 0.55 + on * 0.45; g.beginPath(); g.ellipse(bx, by + 4, 2.6, 3.8, 0, 0, TAU); g.fill(); g.globalAlpha = 1;
+      g.fillStyle = '#555'; g.fillRect(bx - 1.6, by - 1, 3.2, 2.4);
+    }
+  }
+  function tree(g, x, y, h, t) {
+    g.fillStyle = '#5d4037'; g.fillRect(x - 2, y - h * 0.18, 4, h * 0.18);
+    g.fillStyle = '#1f7a3f';
+    for (var i = 0; i < 3; i++) { var yy = y - h * 0.15 - i * h * 0.24, ww = h * (0.42 - i * 0.1); g.beginPath(); g.moveTo(x - ww, yy); g.lineTo(x + ww, yy); g.lineTo(x, yy - h * 0.38); g.closePath(); g.fill(); }
+    var orn = ['#ff5252', '#ffd740', '#40c4ff'];
+    for (var k = 0; k < 6; k++) { var ox = x + Math.sin(k * 2.1) * h * 0.18 * (1 - k / 8), oy = y - h * 0.22 - k * h * 0.09; g.fillStyle = orn[k % 3]; g.globalAlpha = 0.6 + 0.4 * Math.sin(t * 3 + k); g.beginPath(); g.arc(ox, oy, 1.6, 0, TAU); g.fill(); }
+    g.globalAlpha = 1; g.fillStyle = '#ffd740'; star(g, x, y - h * 0.9, 4, 5); g.fill(); glowCircle(g, x, y - h * 0.9, 10, 'rgba(255,215,64,.9)', 0.35 + 0.2 * Math.sin(t * 2));
+  }
+  function snowman(g, x, y, s, t) {
+    g.fillStyle = '#f7fbff'; g.beginPath(); g.arc(x, y - 9 * s, 9 * s, 0, TAU); g.fill(); g.beginPath(); g.arc(x, y - 23 * s, 6.4 * s, 0, TAU); g.fill();
+    g.fillStyle = '#222'; g.fillRect(x - 5 * s, y - 33 * s, 10 * s, 2 * s); g.fillRect(x - 3.2 * s, y - 40 * s, 6.4 * s, 7 * s);
+    g.beginPath(); g.arc(x - 2 * s, y - 24 * s, 0.9 * s, 0, TAU); g.arc(x + 2 * s, y - 24 * s, 0.9 * s, 0, TAU); g.fill();
+    g.fillStyle = '#ff8a3d'; g.beginPath(); g.moveTo(x, y - 22 * s); g.lineTo(x + 5 * s, y - 21 * s); g.lineTo(x, y - 20.5 * s); g.fill();
+    g.fillStyle = '#d32f2f'; g.fillRect(x - 6 * s, y - 17.5 * s, 12 * s, 2.4 * s); g.fillRect(x + 3 * s, y - 17.5 * s, 2.4 * s, 6 * s + Math.sin(t * 2) * s);
+    g.strokeStyle = '#6d4c33'; g.lineWidth = 1.2 * s; g.beginPath(); g.moveTo(x - 8 * s, y - 12 * s); g.lineTo(x - 15 * s, y - 17 * s + Math.sin(t * 1.5) * s); g.moveTo(x + 8 * s, y - 12 * s); g.lineTo(x + 15 * s, y - 18 * s); g.stroke();
+  }
+  function snowGround(g, W, H) { g.fillStyle = 'rgba(240,248,255,.85)'; g.beginPath(); g.moveTo(0, H); for (var x = 0; x <= W; x += 20) g.lineTo(x, H - 3 - Math.sin(x * 0.05) * 2); g.lineTo(W, H); g.closePath(); g.fill(); }
+  function pumpkin(g, x, y, s, t) {
+    glowCircle(g, x, y - 7 * s, 16 * s, 'rgba(255,140,0,.9)', 0.25 + 0.12 * Math.sin(t * 7 + x));
+    g.fillStyle = '#e8740c'; for (var i = -1; i <= 1; i++) { g.beginPath(); g.ellipse(x + i * 4.5 * s, y - 7 * s, 5.5 * s, 7 * s, 0, 0, TAU); g.fill(); }
+    g.fillStyle = '#4e7d2a'; g.fillRect(x - 1 * s, y - 16 * s, 2 * s, 4 * s);
+    g.fillStyle = '#ffd34d'; g.globalAlpha = 0.75 + 0.25 * Math.sin(t * 9 + x);
+    g.beginPath(); g.moveTo(x - 5 * s, y - 10 * s); g.lineTo(x - 2 * s, y - 10 * s); g.lineTo(x - 3.5 * s, y - 12.5 * s); g.closePath(); g.moveTo(x + 5 * s, y - 10 * s); g.lineTo(x + 2 * s, y - 10 * s); g.lineTo(x + 3.5 * s, y - 12.5 * s); g.closePath(); g.fill();
+    g.beginPath(); g.moveTo(x - 5 * s, y - 6 * s); g.lineTo(x + 5 * s, y - 6 * s); g.lineTo(x + 3 * s, y - 3.5 * s); g.lineTo(x + 1 * s, y - 5 * s); g.lineTo(x - 1 * s, y - 3.5 * s); g.lineTo(x - 3 * s, y - 5 * s); g.closePath(); g.fill(); g.globalAlpha = 1;
+  }
+  function bat(g, x, y, s, t) {
+    var f = Math.sin(t * 12) * 0.8;
+    g.fillStyle = '#5a4a86'; g.beginPath(); g.moveTo(x, y);
+    g.quadraticCurveTo(x - 6 * s, y - 6 * s * f - 2 * s, x - 12 * s, y - 2 * s * f); g.quadraticCurveTo(x - 7 * s, y + 1 * s, x - 3 * s, y + 3 * s);
+    g.lineTo(x + 3 * s, y + 3 * s); g.quadraticCurveTo(x + 7 * s, y + 1 * s, x + 12 * s, y - 2 * s * f); g.quadraticCurveTo(x + 6 * s, y - 6 * s * f - 2 * s, x, y); g.fill();
+    g.fillStyle = '#ffcc33'; g.beginPath(); g.arc(x - 1.2 * s, y + 0.6 * s, 0.6 * s, 0, TAU); g.arc(x + 1.2 * s, y + 0.6 * s, 0.6 * s, 0, TAU); g.fill();
+  }
+  function butterfly(g, x, y, s, t, c) {
+    var f = Math.abs(Math.sin(t * 9)) * 0.75 + 0.25;
+    g.save(); g.translate(x, y); g.scale(f, 1); g.fillStyle = c; g.globalAlpha = 0.9;
+    g.beginPath(); g.ellipse(-4 * s, -3 * s, 4 * s, 5 * s, -0.5, 0, TAU); g.ellipse(4 * s, -3 * s, 4 * s, 5 * s, 0.5, 0, TAU); g.fill();
+    g.beginPath(); g.ellipse(-3 * s, 3 * s, 2.6 * s, 3.2 * s, 0.4, 0, TAU); g.ellipse(3 * s, 3 * s, 2.6 * s, 3.2 * s, -0.4, 0, TAU); g.fill();
+    g.restore(); g.fillStyle = '#2b2b2b'; g.fillRect(x - 0.6 * s, y - 5 * s, 1.2 * s, 10 * s);
+  }
+  function flower(g, x, y, s, t, c) {
+    var sway = Math.sin(t * 1.5 + x * 0.05) * 2;
+    g.strokeStyle = '#3f8f3f'; g.lineWidth = 1.4; g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + sway, y - 8 * s, x + sway, y - 15 * s); g.stroke();
+    g.fillStyle = c; for (var i = 0; i < 5; i++) { var a = i * TAU / 5 + t * 0.2; g.beginPath(); g.ellipse(x + sway + Math.cos(a) * 3.6 * s, y - 15 * s + Math.sin(a) * 3.6 * s, 2.8 * s, 2 * s, a, 0, TAU); g.fill(); }
+    g.fillStyle = '#ffd54f'; g.beginPath(); g.arc(x + sway, y - 15 * s, 2 * s, 0, TAU); g.fill();
+  }
+  function sun(g, x, y, r, t) {
+    glowCircle(g, x, y, r * 3, 'rgba(255,200,60,.8)', 0.45);
+    g.save(); g.translate(x, y); g.rotate(t * 0.15); g.strokeStyle = 'rgba(255,214,90,.8)'; g.lineWidth = 2;
+    for (var i = 0; i < 12; i++) { g.rotate(TAU / 12); g.beginPath(); g.moveTo(r * 1.35, 0); g.lineTo(r * 1.85 + Math.sin(t * 3 + i) * 2, 0); g.stroke(); }
+    g.restore(); g.fillStyle = '#ffcf3f'; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+  }
+  function bird(g, x, y, s, t) { var f = Math.sin(t * 8) * 3 * s; g.strokeStyle = 'rgba(230,236,255,.85)'; g.lineWidth = 1.4; g.beginPath(); g.moveTo(x - 6 * s, y - f); g.quadraticCurveTo(x - 3 * s, y - 3 * s, x, y); g.quadraticCurveTo(x + 3 * s, y - 3 * s, x + 6 * s, y - f); g.stroke(); }
+  function waves(g, W, H, t) {
+    var cols = ['rgba(64,164,223,.55)', 'rgba(40,128,200,.65)', 'rgba(24,96,170,.8)'];
+    for (var k = 0; k < 3; k++) { g.fillStyle = cols[k]; g.beginPath(); g.moveTo(0, H); for (var x = 0; x <= W; x += 8) g.lineTo(x, H - 6 - k * -2 - (2 - k) * 4 - Math.sin(x * 0.03 + t * (1.2 + k * 0.4) + k) * 3); g.lineTo(W, H); g.closePath(); g.fill(); }
+  }
+  function moon(g, x, y, r, t) {
+    glowCircle(g, x, y, r * 2.6, 'rgba(255,240,190,.9)', 0.35 + 0.05 * Math.sin(t));
+    g.fillStyle = '#fff3c4'; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+    g.fillStyle = 'rgba(210,190,140,.45)'; g.beginPath(); g.arc(x - r * 0.3, y - r * 0.2, r * 0.18, 0, TAU); g.arc(x + r * 0.25, y + r * 0.3, r * 0.13, 0, TAU); g.arc(x + r * 0.35, y - r * 0.35, r * 0.09, 0, TAU); g.fill();
+  }
+  function songpyeon(g, x, y, s, c) { g.fillStyle = c; g.beginPath(); g.ellipse(x, y, 5.5 * s, 3.6 * s, 0, Math.PI, 0); g.quadraticCurveTo(x, y + 2 * s, x - 5.5 * s, y); g.fill(); }
+  function egg(g, x, y, s, c1, c2) { g.fillStyle = c1; g.beginPath(); g.ellipse(x, y - 6 * s, 4.4 * s, 6 * s, 0, 0, TAU); g.fill(); g.strokeStyle = c2; g.lineWidth = 1.3 * s; g.beginPath(); g.moveTo(x - 4 * s, y - 7 * s); g.lineTo(x - 1.5 * s, y - 5 * s); g.lineTo(x + 1.5 * s, y - 7 * s); g.lineTo(x + 4 * s, y - 5 * s); g.stroke(); }
+  function hat(g, x, y, s) { g.fillStyle = '#1f9a3c'; g.fillRect(x - 9 * s, y - 2 * s, 18 * s, 3 * s); g.fillRect(x - 6 * s, y - 14 * s, 12 * s, 12 * s); g.fillStyle = '#222'; g.fillRect(x - 6 * s, y - 6 * s, 12 * s, 2.4 * s); g.fillStyle = '#f2c14e'; g.fillRect(x - 1.8 * s, y - 6.8 * s, 3.6 * s, 4 * s); }
+  function rabbitMoon(g, x, y, s) { g.fillStyle = 'rgba(160,140,100,.55)'; g.beginPath(); g.ellipse(x, y, 4 * s, 3 * s, 0, 0, TAU); g.arc(x - 3.5 * s, y - 2.5 * s, 2.2 * s, 0, TAU); g.fill(); g.beginPath(); g.ellipse(x - 4 * s, y - 6 * s, 0.9 * s, 2.6 * s, -0.2, 0, TAU); g.fill(); }
+
+  // ───────── 테마 ─────────
+  function makeTheme(k, W, H, dens) {
+    function n(x) { return Math.max(4, Math.round(x * dens * W / 600)); }
+    var th = { fields: [], fw: null, trav: [], deco: null, sky: null, wind: 0 };
+    if (k === 'christmas') { th.fields.push(new Field('snow', n(46), W, H)); th.trav.push(new Traveler('santa', 22)); th.deco = function (g, W, H, t) { lights(g, W, H, t); snowGround(g, W, H); tree(g, W - 26, H - 2, Math.min(52, H * 0.85), t); }; }
+    else if (k === 'newyear') { th.fw = new Fireworks(['#ffd54f', '#ff6e6e', '#7cd3ff', '#c38bff', '#7dffb0']); th.fields.push(new Field('spark', n(18), W, H)); }
+    else if (k === 'winter') { th.fields.push(new Field('snow', n(40), W, H)); th.deco = function (g, W, H, t) { snowGround(g, W, H); snowman(g, W - 28, H - 2, Math.min(1.2, H / 60), t); }; }
+    else if (k === 'valentine') { th.fields.push(new Field('heart', n(22), W, H)); }
+    else if (k === 'spring' || k === 'flowers') {
+      var bfs = []; for (var i = 0; i < (k === 'flowers' ? 3 : 2); i++) bfs.push({ x: rnd(0, W), y: rnd(10, H - 20), ph: rnd(0, TAU), c: pick(['#ffb74d', '#ba68c8', '#4fc3f7', '#f06292']), sp: rnd(18, 32) });
+      var fl = []; var cnt = Math.max(5, Math.floor(W / 38)); for (var j = 0; j < cnt; j++) fl.push({ x: (j + 0.5) * W / cnt + rnd(-8, 8), s: rnd(0.8, 1.1), c: pick(k === 'flowers' ? ['#ff6f91', '#ff9671', '#ffc75f', '#d65db1', '#f9f871'] : ['#b5e48c', '#ffd6e0', '#fff1a8']) });
+      th.deco = function (g, W, H, t, dt) {
+        fl.forEach(function (f) { flower(g, f.x, H, f.s * Math.min(1, H / 60), t, f.c); });
+        bfs.forEach(function (b) { b.x += b.sp * dt; if (b.x > W + 20) b.x = -20; b.y = clamp(b.y + Math.sin(t * 1.3 + b.ph) * 18 * dt, 8, H - 24); butterfly(g, b.x, b.y, Math.min(1, H / 60), t + b.ph, b.c); });
+      };
+    }
+    else if (k === 'stpatrick') { th.fields.push(new Field('clover', n(20), W, H)); th.deco = function (g, W, H, t) { hat(g, W - 22, H - 4, Math.min(1.3, H / 50)); for (var i = 0; i < 4; i++) { g.fillStyle = '#f2c14e'; g.beginPath(); g.ellipse(W - 46 + i * 5, H - 4 - (i % 2) * 2, 3, 1.6, 0, 0, TAU); g.fill(); } }; }
+    else if (k === 'blossom') { th.fields.push(new Field('petal', n(34), W, H)); th.wind = 6; th.trav.push(new Traveler('bunny', 26)); th.deco = function (g, W, H) { var cols = [['#ff8fb1', '#fff'], ['#8fd3ff', '#ffe066'], ['#b9f18c', '#ff8fb1']]; for (var i = 0; i < 3; i++) egg(g, 18 + i * 13, H - 2, Math.min(1, H / 60), cols[i][0], cols[i][1]); }; }
+    else if (k === 'summer') { var bs = []; for (var q = 0; q < 4; q++) bs.push({ x: rnd(0, W), y: rnd(10, H * 0.5), s: rnd(0.7, 1.1), sp: rnd(26, 40), ph: rnd(0, TAU) }); th.deco = function (g, W, H, t, dt) { sun(g, W - 34, H * 0.45, Math.min(14, H * 0.2), t); bs.forEach(function (b) { b.x += b.sp * dt; if (b.x > W + 10) { b.x = -10; b.y = rnd(10, H * 0.5); } bird(g, b.x, b.y + Math.sin(t + b.ph) * 3, b.s, t + b.ph); }); }; }
+    else if (k === 'july4') { th.fw = new Fireworks(['#ff4d4d', '#ffffff', '#4d7bff', '#ff4d4d', '#4d7bff']); th.fields.push(new Field('spark', n(16), W, H)); }
+    else if (k === 'beach') { th.deco = function (g, W, H, t) { sun(g, W - 34, H * 0.38, Math.min(13, H * 0.18), t); waves(g, W, H, t); g.save(); g.translate(W * 0.18 + Math.sin(t * 0.3) * 30, H - 15 + Math.sin(t * 1.4) * 1.5); g.fillStyle = '#fff'; g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -16); g.lineTo(9, 0); g.closePath(); g.fill(); g.fillStyle = '#a0522d'; g.beginPath(); g.moveTo(-9, 1); g.lineTo(13, 1); g.lineTo(9, 5); g.lineTo(-6, 5); g.closePath(); g.fill(); g.restore(); }; }
+    else if (k === 'chuseok') { th.fields.push(new Field('leaf', n(14), W, H)); th.fields.push(new Field('spark', n(14), W, H)); th.deco = function (g, W, H, t) { var r = Math.min(20, H * 0.3); moon(g, W - 40, H * 0.45, r, t); rabbitMoon(g, W - 38, H * 0.45 + r * 0.25, r / 14); var c = ['#f6c1d0', '#cde8b5', '#fff4d6', '#e6d0f5']; for (var i = 0; i < 4; i++) songpyeon(g, 18 + i * 13, H - 3, Math.min(1, H / 55), c[i]); }; }
+    else if (k === 'halloween') { th.trav.push(new Traveler('ghost', 24)); var bats = []; for (var b = 0; b < 4; b++) bats.push({ x: rnd(0, W), y: rnd(10, H * 0.6), sp: rnd(30, 55), ph: rnd(0, TAU), s: rnd(0.7, 1.05) }); th.fields.push(new Field('spark', n(10), W, H)); th.deco = function (g, W, H, t, dt) { var r = Math.min(16, H * 0.24); moon(g, W - 34, H * 0.38, r, t); bats.forEach(function (o) { o.x += o.sp * dt; if (o.x > W + 20) { o.x = -20; o.y = rnd(10, H * 0.6); } bat(g, o.x, o.y + Math.sin(t * 2 + o.ph) * 5, o.s * Math.min(1, H / 60), t + o.ph); }); pumpkin(g, 22, H - 1, Math.min(1.1, H / 55), t); pumpkin(g, 48, H - 1, Math.min(0.85, H / 70), t + 1); }; }
+    else if (k === 'thanksgiving') { th.fields.push(new Field('leaf', n(26), W, H)); th.wind = 4; th.trav.push(new Traveler('turkey', 24)); th.deco = function (g, W, H) { g.fillStyle = 'rgba(120,80,40,.45)'; g.fillRect(0, H - 2, W, 2); }; }
+    return th;
+  }
+
+  // ───────── 실행 ─────────
+  function SeasonFx(host, opts) {
+    opts = opts || {};
+    this.host = host; this.theme = opts.theme || null; this.date = opts.date || null; this.dens = 1; this.running = false;
+    var c = document.createElement('canvas'); c.setAttribute('aria-hidden', 'true');
+    c.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;pointer-events:none;'; // 칸 크기를 바꾸지 않게(절대 위치)
+    host.appendChild(c); this.c = c; this.g = c.getContext('2d');
+    this.greet = document.createElement('div'); this.greet.className = 'sfx-greet'; host.appendChild(this.greet);
+    var self = this;
+    this._resize = function () { try { self.resize(); } catch (e) { self.kill(); } };
+    this._vis = function () { if (!document.hidden) self.last = 0; };
+    window.addEventListener('resize', this._resize);
+    if (window.ResizeObserver) { this.ro = new ResizeObserver(this._resize); this.ro.observe(host); }
+    document.addEventListener('visibilitychange', this._vis);
+    // 현황판이 화면 배율(zoom)을 바꾸면 칸 크기는 그대로라 크기 변화 알림이 안 옴 → 3초마다 배율·화면 밀도만 확인해 선명하게 다시 맞춤
+    this._zk = 0; this._iv = setInterval(function () { try { var z = (parseFloat(getComputedStyle(document.documentElement).zoom) || 1) * Math.min(window.devicePixelRatio || 1, 2); if (Math.abs(z - self._zk) > 0.01) { self._zk = z; self.resize(); } } catch (e) { self.kill(); } }, 3000);
+    this.resize(); this.setTheme(this.theme); this.start();
+  }
+  SeasonFx.prototype.resize = function () {
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // 페이지 확대(zoom) 상태에서도 그림이 흐리지 않게 실제 픽셀 크기로
+    var zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+    this.W = Math.max(1, this.host.clientWidth); this.H = Math.max(1, this.host.clientHeight);
+    var k = dpr * zoom; this.k = k;
+    this.c.width = Math.round(this.W * k); this.c.height = Math.round(this.H * k);
+    this.hidden = this.W < 160 || this.H < 36;
+    this.host.style.visibility = this.hidden ? 'hidden' : '';
+    // 칸 크기가 꽤 달라졌을 때만(배너가 떠 높이가 바뀐 경우 포함) 장면을 다시 만듦 — 기준은 마지막으로 만든 크기
+    if (this.key && this.th && (Math.abs((this._bW || 0) - this.W) > 40 || Math.abs((this._bH || 0) - this.H) > 20)) this.th = makeTheme(this.key, this.W, this.H, this.dens), this._bW = this.W, this._bH = this.H;
+  };
+  SeasonFx.prototype.setTheme = function (k) {
+    this.key = k || themeFor(this.date || new Date());
+    this.th = makeTheme(this.key, this.W, this.H, this.dens); this._bW = this.W; this._bH = this.H;
+    this.greet.textContent = greetingFor(this.key, this.date || new Date());
+    this.greetT = 4; // 처음 4초 뒤 인사말
+  };
+  SeasonFx.prototype.start = function () {
+    if (this.running) return; this.running = true; this.last = 0; this.t = 0; this.slow = 0; this.acc = 0;
+    var self = this;
+    function frame(ts) {
+      if (!self.running) return;
+      requestAnimationFrame(frame);
+      if (document.hidden || self.hidden) { self.last = 0; return; }
+      if (!self.last) { self.last = ts; return; }
+      var dt = (ts - self.last) / 1000;
+      if (dt < 1 / 31) return; // 초당 30장까지만
+      self.last = ts; dt = Math.min(dt, 0.1);
+      try { var t0 = performance.now(); self.draw(dt); self.perf(performance.now() - t0); } catch (e) { self.kill(); }
+    }
+    requestAnimationFrame(frame);
+  };
+  SeasonFx.prototype.perf = function (ms) { // 느린 기기 보호: 그리기에 8ms 넘게 자주 걸리면 입자 줄이기 → 더 느리면 끄기
+    this.acc++; if (ms > 8) this.slow++;
+    if (this.acc >= 150) {
+      if (this.slow > 60) { if (this.dens > 0.4) { this.dens *= 0.6; this.th = makeTheme(this.key, this.W, this.H, this.dens); } else { this.kill(); } }
+      this.acc = 0; this.slow = 0;
+    }
+  };
+  SeasonFx.prototype.stop = function () { this.running = false; };
+  // 완전히 끄기: 그리기·타이머·감시를 모두 멈추고 칸을 숨김(현황판의 다른 부분은 그대로)
+  SeasonFx.prototype.kill = function () {
+    this.running = false; this.dead = true;
+    try { clearInterval(this._iv); } catch (e) { }
+    try { window.removeEventListener('resize', this._resize); } catch (e) { }
+    try { document.removeEventListener('visibilitychange', this._vis); } catch (e) { }
+    try { if (this.ro) this.ro.disconnect(); } catch (e) { }
+    try { this.host.style.display = 'none'; } catch (e) { }
+  };
+  SeasonFx.prototype.draw = function (dt) {
+    var g = this.g, W = this.W, H = this.H, th = this.th; this.t += dt; var t = this.t;
+    g.setTransform(this.k, 0, 0, this.k, 0, 0); g.clearRect(0, 0, W, H);
+    // 양 끝을 부드럽게 흐리게(버튼·숫자와 경계가 딱딱하지 않게)
+    if (th.fw) th.fw.step(g, dt, W, H, t, 1);
+    for (var i = 0; i < th.fields.length; i++) { g.save(); th.fields[i].step(g, dt, W, H, t, th.wind); g.restore(); }
+    if (th.deco) { g.save(); th.deco(g, W, H, t, dt); g.restore(); }
+    for (var j = 0; j < th.trav.length; j++) { g.save(); th.trav[j].step(g, dt, W, H, t); g.restore(); g.setTransform(this.k, 0, 0, this.k, 0, 0); }
+    g.setTransform(this.k, 0, 0, this.k, 0, 0);
+    g.globalCompositeOperation = 'destination-out';
+    var fade = Math.min(28, W * 0.06), gl = g.createLinearGradient(0, 0, fade, 0); gl.addColorStop(0, 'rgba(0,0,0,1)'); gl.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = gl; g.fillRect(0, 0, fade, H);
+    var gr = g.createLinearGradient(W - fade, 0, W, 0); gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,1)'); g.fillStyle = gr; g.fillRect(W - fade, 0, fade, H);
+    g.globalCompositeOperation = 'source-over';
+    // 인사말: 40초마다 7초 동안 살짝 나타났다 사라짐
+    this.greetT -= dt;
+    if (this.greetT <= 0) { if (this.greetT > -dt * 1.5) this.greetFit = this.greet.scrollWidth <= W - 2 * fade - 8; // 칸보다 길면(좁은 화면) 인사말은 건너뜀
+      var ph = -this.greetT; if (!this.greetFit) { this.greet.style.opacity = '0'; if (ph > 7) this.greetT = 40; return; } var a = ph < 1.2 ? ph / 1.2 : ph < 5.8 ? 1 : ph < 7 ? (7 - ph) / 1.2 : 0; this.greet.style.opacity = String(a * 0.92); if (ph > 7) this.greetT = 40; }
+  };
+
+  window.SeasonFx = { mount: function (host, opts) { return new SeasonFx(host, opts); }, themeFor: themeFor, greetingFor: greetingFor,
+    THEMES: ['christmas', 'newyear', 'winter', 'valentine', 'spring', 'stpatrick', 'blossom', 'flowers', 'summer', 'july4', 'beach', 'chuseok', 'halloween', 'thanksgiving'] };
+})();
+
+(function () {
+  try {
+    var host = document.getElementById('seasonFx');
+    if (!host || !window.SeasonFx) return;
+    var q = ''; try { q = new URLSearchParams(location.search).get('fx') || ''; } catch (e) { q = ''; }
+    var off = q === '0' || q === 'off';
+    try { if (localStorage.getItem('sk_fx_off') === '1') off = true; } catch (e) { }
+    try { if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches && !q) off = true; } catch (e) { }
+    if (off) { host.style.display = 'none'; return; }
+    var theme = (q && SeasonFx.THEMES.indexOf(q) >= 0) ? q : null;
+    var fx = SeasonFx.mount(host, { theme: theme });
+    window.__seasonFx = fx;
+    // 자정이 지나 날짜가 바뀌면(예: 12/26 → 12/27 새해) 테마를 자동으로 바꿈 — 10분마다 확인
+    if (!theme) setInterval(function () { try { var k = SeasonFx.themeFor(new Date()); if (k !== fx.key) fx.setTheme(k); } catch (e) { } }, 600000);
+  } catch (e) { try { document.getElementById('seasonFx').style.display = 'none'; } catch (e2) { } }
 })();
 </script>
 </body>
