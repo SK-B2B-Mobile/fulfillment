@@ -1,5 +1,30 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-18 v71(기준 v70) — 단독 오더 1차 검수 '완료' 중복 표시 방지(현장: 1차 완료된 오더를 검색으로 다시 열면 완료 버튼이 또 눌림, 12-18 16:30).
+ *   [원인] 1차 완료(setPackingMoved stage=taken)를 같은 오더에 다시 보내면 1차 시각(L)을 지금 시각으로 덮어쓰고,
+ *     2차 검증완료(M)까지 지워 '2차 검증 대기'로 되돌렸음(TV 보드의 '되돌리기'용 동작을 단독 1차 버튼도 같이 탔음).
+ *   [수정] 단독 오더(STANDALONE_ORDERS)에 taken 이 왔는데 L 또는 M 에 이미 시각이 있으면 아무것도 쓰지 않고
+ *     { ok:true, alreadyDone:true, doneStage:1|2, doneAt } 만 돌려줌(잠금 안에서 그 줄 확인 → 쓰기·버전·검수 동기화·대기열 없음).
+ *     - 단독 오더에 taken 을 보내는 곳은 batch.html 1차 검수 완료 버튼뿐(TV 보드는 총량 배치만) → 다른 화면 동작 그대로.
+ *     - 총량 배치(TV 보드 핑크/파랑/주황 되돌리기)는 예전과 100% 같음. 화면이 응답을 놓쳐 다시 보낸 요청도 성공(ok)으로 끝남.
+ *     - 비상: 스크립트 속성 SS_TAKEN_GUARD_OFF=1 → v70 과 똑같이.
+ *   getStandaloneOrders — takenAt(1차 완료 시각) · verifiedAt(2차 완료 시각) 글자 2개 추가(화면 표시용, 기존 값은 그대로).
+ *   그 밖에는 v70 과 같음. (짝: batch v59)
+ * ★ 2026-12-17 v70(기준 v69) — 로드맵 7-2: 완료 버튼 저장(setPackingMoved) 고정 비용 줄이기 + 슬립 출력 기록이 공용 잠금을 막지 않게.
+ *   [실측 12-17] 15:41:15~15:43:49 슬립 출력 기록(logSlipPrint)이 공용 잠금(DocumentLock)을 쥔 채 시트 쓰기에서 153.8초 멈춤
+ *     → 그 사이 setPackingMoved 3건 · upsertJob 6건 '⛔잠금대기실패'. setPackingMoved 는 고객사 줄 찾기(read) 1.2~2.7초(최대 14.8초),
+ *     Firestore 대기열 시트 줄 추가(queue) 평소 0.5~1초, 시트가 바쁠 때 4~13초.
+ *   [C] logSlipPrint — 공용 잠금을 쓰지 않음. 있는 인보이스 줄은 그 줄만 덮어쓰고(예전과 같은 값), 새 인보이스는 appendRow(구글이 줄 자리를
+ *       하나씩 정해 줘서 다른 인보이스 기록과 같은 줄을 덮지 않음). 기록 내용(인보이스·종류·배치·최종 출력 시각·작업자·횟수)은 같음.
+ *       비상: 스크립트 속성 SLIP_LOG_LOCK=1 → v69 와 똑같이(공용 잠금 사용).
+ *   [A] setPackingMoved — BatchCustomers '배치|인보이스 → 줄 번호' 목록을 캐시(bcRowIdx_v1, 6시간)에 두고, 시트 마지막 줄 번호가 같을 때만
+ *       그 한 줄(A~M)을 1번 읽어 배치·인보이스가 맞는지 확인한 뒤 사용. 다르거나 없으면 예전과 똑같이 전체를 읽어 찾고 목록을 다시 만듦.
+ *       (줄 추가·삭제가 있으면 마지막 줄 번호가 바뀌어 자동으로 전체 찾기). 쓰는 칸·값은 예전과 같음.
+ *   [B] setPackingMoved — Firestore 패킹 상태 문서(packingStatus, 화면에서 읽는 곳 없음 — 기록용)를 FirestoreQueue 시트 대신
+ *       캐시 목록(pkQ_v1, 문서마다 마지막 상태 1개)에 잠금 안에서 담음 → 1분 동기화(FirestoreSync v8z5 _pkqDrain_)가 Firestore 에 씀.
+ *       캐시에 못 담으면(실패·너무 많음·FirestoreSync 가 옛 버전) 예전처럼 시트 대기열. 구글 시트 K/L/M 저장은 예전과 똑같이 즉시.
+ *       비상: 스크립트 속성 PKQ_OFF=1 → 예전처럼 시트 대기열.
+ *   그 밖에는 v69 와 같음. (짝: FirestoreSync v8z5)
  * ★ 2026-12-14 v69(기준 v68) — 1차 검수 완료 판정을 '총수량 합계'에서 '상품(바코드)별 충족'으로(현장: IN00503655 잘못된 PASS, 12-14 17:30).
  *   [원인] 완료 판정이 '스캔 합계 ≥ 필요 합계'라서, 한 상품이 중복 기록(40→80)되면 다른 3개 상품(25개)이 0개여도 PASS.
  *   [수정] 상품별로 min(그 상품 스캔, 그 상품 필요−이슈)만 인정해서 합산 → 모든 상품이 각각 다 차야 완료.
@@ -1500,6 +1525,7 @@ function addStandaloneOrder_bsCore_(data) {
     const bcLast = bc.getLastRow();
     if (bcLast >= 2) {
       const rows = bc.getRange(2, 1, bcLast - 1, 2).getValues();
+      _bcRowIdxClear_(); // ★ v70 — 줄을 지우고 다시 붙이면 마지막 줄 번호가 같을 수 있어 줄 번호 목록을 바로 지움
       for (let i = rows.length - 1; i >= 0; i--) {
         if (String(rows[i][0]) === STANDALONE_BATCH_ID && String(rows[i][1]) === invoice) bc.deleteRow(i + 2);
       }
@@ -1565,6 +1591,13 @@ function addStandaloneOrder_bsCore_(data) {
 }
 
 /* getStandaloneOrders — 지금까지 등록된 단독 오더 전체 목록(진행상태 포함). */
+function _soAt_(v) { // ★ v71 — 시각 칸 → 'yyyy-MM-dd HH:mm:ss' 글자(비었으면 '')
+  if (v === null || v === undefined || v === '') return '';
+  try { return (v instanceof Date) ? fmtDate_(v, batchTz_(), 'yyyy-MM-dd HH:mm:ss') : String(v); } catch (e) { return ''; }
+}
+function _ssTakenGuardOn_() { // ★ v71 — 비상 스위치 SS_TAKEN_GUARD_OFF=1 이면 끔
+  try { return PropertiesService.getScriptProperties().getProperty('SS_TAKEN_GUARD_OFF') !== '1'; } catch (e) { return true; }
+}
 function getStandaloneOrders() {
   try {
     const bc = bcustSheetSafe_();
@@ -1588,6 +1621,8 @@ function getStandaloneOrders() {
         movedToPacking: !!r[10],
         takenOut: !!r[11],
         packVerified: !!r[12],
+        takenAt: _soAt_(r[11]),    // ★ v71 — 화면 표시용(1차 완료 시각)
+        verifiedAt: _soAt_(r[12]), // ★ v71 — 화면 표시용(2차 완료 시각)
         createdAt: createdAt, // ★ 2026-09-02 신규 — 등록 시각(옛날 등록건은 이 값이 비어있을 수 있음, 정상)
       });
     });
@@ -1635,6 +1670,7 @@ function removeStandaloneOrder_bsCore_(data) {
     const bcLast = bc.getLastRow();
     if (bcLast >= 2) {
       const rows = bc.getRange(2, 1, bcLast - 1, 2).getValues();
+      _bcRowIdxClear_(); // ★ v70 — 줄을 지우고 다시 붙이면 마지막 줄 번호가 같을 수 있어 줄 번호 목록을 바로 지움
       for (let i = rows.length - 1; i >= 0; i--) {
         if (String(rows[i][0]) === STANDALONE_BATCH_ID && String(rows[i][1]) === invoice) { bc.deleteRow(i + 2); removed++; }
       }
@@ -1683,6 +1719,7 @@ function removeStandaloneOrdersBulk_bsCore_(data) {
     const bcLast = bc.getLastRow();
     if (bcLast >= 2) {
       const rows = bc.getRange(2, 1, bcLast - 1, 2).getValues();
+      _bcRowIdxClear_(); // ★ v70 — 줄을 지우고 다시 붙이면 마지막 줄 번호가 같을 수 있어 줄 번호 목록을 바로 지움
       for (let i = rows.length - 1; i >= 0; i--) {
         if (String(rows[i][0]) === STANDALONE_BATCH_ID && invoiceSet[String(rows[i][1])]) { bc.deleteRow(i + 2); removedCount++; }
       }
@@ -1932,6 +1969,84 @@ function _drainInvMirrorDirty_(maxN) {
   return take.length;
 }
 
+/* ===================== ★ v70 [A] BatchCustomers 줄 번호 목록 (setPackingMoved 전용 지름길) =====================
+ * 값: { n: 목록을 만들 때 시트 마지막 줄 번호, m: { 배치: { 인보이스: 줄 번호 } } } — 캐시 6시간. (배치 이름은 한 번만 적어 크기를 줄임 — 약 5천 줄까지)
+ *   같은 배치·인보이스가 2줄 이상이면 줄 번호 대신 0(= 지름길 쓰지 않음, 항상 예전처럼 전체 찾기 → 예전과 같이 '처음 줄').
+ * 쓰는 쪽은 반드시 (1) 지금 마지막 줄 번호 === n 이고 (2) 그 줄의 A·B 가 배치·인보이스와 같을 때만 사용 → 틀린 줄에 쓰지 않음.
+ * 줄 추가·삭제(배치 만들기·보관 등)는 마지막 줄 번호를 바꾸므로 다음 호출이 예전처럼 전체를 읽고 목록을 다시 만듦.
+ * 단독 오더 추가·삭제(지우고 다시 붙여 마지막 줄 번호가 같을 수 있음)와 사람의 시트 직접 수정 신호 때는 목록을 바로 지움(_bcRowIdxClear_).
+ * 캐시 실패·목록이 너무 큼(90KB 초과)·비상 스위치(BC_ROWIDX_OFF=1) → 지름길 없이 예전과 같음. */
+var BC_ROWIDX_KEY_ = 'bcRowIdx_v1';
+function _bcRowIdxOn_() {
+  try { return PropertiesService.getScriptProperties().getProperty('BC_ROWIDX_OFF') !== '1'; } catch (e) { return false; }
+}
+function _bcRowIdxClear_() { try { CacheService.getScriptCache().remove(BC_ROWIDX_KEY_); } catch (e) { /* 무시 — 다음 확인(마지막 줄·A·B)이 지켜 줌 */ } }
+function _bcRowHint_(batchId, invoice, last) {
+  if (!_bcRowIdxOn_()) return 0;
+  try {
+    const raw = CacheService.getScriptCache().get(BC_ROWIDX_KEY_);
+    if (!raw) return 0;
+    const o = JSON.parse(raw);
+    if (!o || o.n !== last || !o.m || typeof o.m !== 'object') return 0;
+    const b = String(batchId), inv = String(invoice);
+    if (!Object.prototype.hasOwnProperty.call(o.m, b)) return 0;
+    const mb = o.m[b];
+    if (!mb || typeof mb !== 'object' || !Object.prototype.hasOwnProperty.call(mb, inv)) return 0;
+    const r = mb[inv];
+    return (typeof r === 'number' && r >= 2 && r <= last && Math.floor(r) === r) ? r : 0;
+  } catch (e) { return 0; }
+}
+function _bcRowIdxSave_(rows, last) {
+  if (!_bcRowIdxOn_()) return;
+  try {
+    const m = {};
+    for (let i = 0; i < rows.length; i++) {
+      const b = String(rows[i][0]), inv = String(rows[i][1]);
+      if (!Object.prototype.hasOwnProperty.call(m, b)) m[b] = {};
+      if (Object.prototype.hasOwnProperty.call(m[b], inv)) m[b][inv] = 0; // 같은 조합이 또 있음 → 이 조합은 지름길 쓰지 않음
+      else m[b][inv] = i + 2;
+    }
+    const txt = JSON.stringify({ n: last, m: m });
+    const c = CacheService.getScriptCache();
+    if (txt.length > 90000) { c.remove(BC_ROWIDX_KEY_); return; }
+    c.put(BC_ROWIDX_KEY_, txt, 21600);
+  } catch (e) { _bcRowIdxClear_(); /* 못 넣었으면 옛 목록도 지움 — 다음에 다시 전체 찾기 */ }
+}
+
+/* ===================== ★ v70 [B] Firestore 패킹 상태 문서 캐시 목록 =====================
+ * 값: { '배치_인보이스': { d: 문서, n: 실패 횟수 } } — 문서마다 마지막 상태 1개(Firestore 문서도 같은 이름으로 덮어쓰므로 결과 같음).
+ * _pkqPush_ 는 반드시 공용 잠금(DocumentLock) 안에서 부름(읽고-고쳐-쓰는 사이에 다른 저장이 끼지 않게). 꺼내는 쪽(FirestoreSync _pkqDrain_)도 같은 잠금.
+ * false 를 돌려주면 부르는 쪽이 예전처럼 시트 대기열(queueFirestoreWrite_)에 넣음. 그때는 같은 문서의 옛 상태를 목록에서 지움(나중에 옛 상태가 덮어쓰지 않게). */
+var PKQ_KEY_ = 'pkQ_v1';
+var PKQ_MAX_ = 300;
+function _pkqOn_() {
+  if (typeof _pkqDrain_ !== 'function') return false; // FirestoreSync 가 꺼내는 기능이 없는 버전이면 예전 방식
+  try { return PropertiesService.getScriptProperties().getProperty('PKQ_OFF') !== '1'; } catch (e) { return false; }
+}
+function _pkqPush_(doc) {
+  if (!doc || !doc.batchId || !doc.invoice) return false;
+  const id = String(doc.batchId) + '_' + String(doc.invoice);
+  let c = null, m = null;
+  try {
+    c = CacheService.getScriptCache();
+    const raw = c.get(PKQ_KEY_);
+    m = raw ? JSON.parse(raw) : {};
+    if (!m || typeof m !== 'object' || Array.isArray(m)) m = null;
+  } catch (e) { m = null; }
+  const on = _pkqOn_();
+  if (on && m) {
+    try {
+      m[id] = { d: doc, n: 0 };
+      const txt = JSON.stringify(m);
+      if (Object.keys(m).length <= PKQ_MAX_ && txt.length <= 90000) { c.put(PKQ_KEY_, txt, 21600); return true; }
+      delete m[id];
+    } catch (e2) { try { delete m[id]; } catch (e3) { /* 무시 */ } }
+  }
+  // 시트 대기열로 감 → 목록에 남은 같은 문서의 옛 상태는 지움(시트 쪽 새 상태를 나중에 덮어쓰지 않게)
+  try { if (c && m && Object.prototype.hasOwnProperty.call(m, id)) { delete m[id]; c.put(PKQ_KEY_, JSON.stringify(m), 21600); } } catch (e4) { /* 무시 — 기록용 문서라 화면 영향 없음 */ }
+  return false;
+}
+
 // ★ v30 — 배치 사본 표시는 잠금이 풀린 뒤 한 번(원래 내용은 setPackingMoved_bsCore_)
 function setPackingMoved(data) {
   // ★ 2026-11-05 v37 — 측정만(동작 동일): 완료 버튼 저장이 30초 가까이 걸리는 원인 찾기. 3초 넘으면 구간별 시간을 기록 → showPackingMovedTiming
@@ -1991,7 +2106,8 @@ function showPackingMovedTiming() {
     'lock=저장 순서 기다림 끝 · read=고객사 행 찾기 · pv=2차 검증 상태 재계산(verified 만) · write=칸 쓰기 · bump=버전 표시 · unlock=잠금 해제 · insp=Jobs 검수 결과 쓰기 · queue=Firestore 대기열 · end=끝\n' +
     '(v38) insp 안: i.pre=미완료 사전확인 · i.bc=고객사 정보 · i.iss=이슈 · i.items=상품줄 · i.scan=스캔 합산 · i.find=Jobs 인보이스 줄 찾기 · i.cur=Jobs 현재 값 · i.save=검수 결과 저장 끝\n' +
     '(v39) i.skip=같은 결과라 계산 건너뜀(이슈 변화 없음 + Jobs 값 동일)\n' +
-    '(v40) i.save 안: s.find=Jobs 줄 찾기 · s.write=칸 쓰기 · s.bump=버전 표시 · s.mirror=영업 상세 사본 바로 계산 · s.mirrorL=사본은 응답 뒤로(화면이 바로 요청)\n' + v;
+    '(v40) i.save 안: s.find=Jobs 줄 찾기 · s.write=칸 쓰기 · s.bump=버전 표시 · s.mirror=영업 상세 사본 바로 계산 · s.mirrorL=사본은 응답 뒤로(화면이 바로 요청)\n' +
+    '(v70) read(hit)=줄 번호 지름길로 찾음(1줄만 읽음) · pkq=Firestore 문서를 캐시 목록에 담음(시트 대기열 없음) · pkq(no)=못 담아 queue(시트)로\n' + v;
   Logger.log(t);
   return t;
 }
@@ -2012,6 +2128,7 @@ function setPackingMoved_bsCore_(data) {
   let mirrorInvoice = null; // ★ 세션A 신규 — 락 밖에서 상세조회 미러 갱신하기 위해 스코프 확장
   let packingDocForFirestore = null; // ★ 세션C 신규 — 락 밖에서 Firestore 이중쓰기하기 위해 스코프 확장
   let _alreadyVerified = false, _alreadyAt = ''; // ★ 2026-11-17 v48
+  let _pkqQueued = false; // ★ v70 [B] 캐시 목록에 담았는지
   try {
     const batchId = data.batchId, invoice = data.invoice;
     mirrorInvoice = invoice;
@@ -2031,16 +2148,31 @@ function setPackingMoved_bsCore_(data) {
     const bc = bcustSheetSafe_();
     const last = bc.getLastRow();
     if (last < 2) return { ok: false, error: '해당 고객사 행을 찾지 못했습니다' };
-    const rows = bc.getRange(2, 1, last - 1, 2).getValues();
-    _pmMark_('read');
+    // ★ v70 [A] 줄 번호 지름길 — 목록의 마지막 줄 번호가 지금과 같을 때만, 그 한 줄(A~M)을 읽어 배치·인보이스가 맞으면 사용.
+    //   아니면 예전과 똑같이 A·B 열 전체를 읽어 찾고, 읽은 김에 목록을 다시 만듦.
+    let _hitRow = 0, _hitKlm = null;
+    const _hint = _bcRowHint_(batchId, invoice, last);
+    if (_hint) {
+      try {
+        const _hv = bc.getRange(_hint, 1, 1, 13).getValues()[0];
+        if (String(_hv[0]) === String(batchId) && String(_hv[1]) === String(invoice)) { _hitRow = _hint; _hitKlm = [_hv[10], _hv[11], _hv[12]]; }
+      } catch (eHint) { _hitRow = 0; _hitKlm = null; }
+    }
+    const rows = _hitRow ? [] : bc.getRange(2, 1, last - 1, 2).getValues();
+    if (!_hitRow) _bcRowIdxSave_(rows, last);
+    _pmMark_(_hitRow ? 'read(hit)' : 'read');
     let found = false;
-    for (let i = 0; i < rows.length; i++) {
-      if (String(rows[i][0]) !== String(batchId)) continue;
-      if (String(rows[i][1]) !== String(invoice)) continue;
-      const row = i + 2;
+    const _scanN = _hitRow ? 1 : rows.length;
+    for (let i = 0; i < _scanN; i++) {
+      if (!_hitRow) {
+        if (String(rows[i][0]) !== String(batchId)) continue;
+        if (String(rows[i][1]) !== String(invoice)) continue;
+      }
+      const row = _hitRow || (i + 2);
       // ★ 2026-10-28 속도 — K:M(이동/가져감/검증 시각)을 1번 읽고 1~2번만 씀. 예전엔 읽기·쓰기 5~6번(셀마다 개별 호출)을 락을 쥔 채 해서 슬롯을 연달아 누르면 줄이 길어졌음.
       //   저장되는 값·의미는 예전과 동일(핑크=K / 파랑=L / 주황=M, 되돌리면 뒤 단계 초기화).
-      const _klm = bc.getRange(row, 11, 1, 3).getValues()[0];
+      //   ★ v70 — 지름길로 찾았으면 방금 읽은 그 줄의 K:M 을 그대로 씀(같은 칸 같은 값)
+      const _klm = _hitRow ? _hitKlm : bc.getRange(row, 11, 1, 3).getValues()[0];
       const _K = _klm[0], _L = _klm[1];
       const _nowS = batchNow_();
       let _kOut = String(_K || ''), _lOut = String(_L || ''), _mOut = String(_klm[2] || '');
@@ -2052,6 +2184,13 @@ function setPackingMoved_bsCore_(data) {
         if (!_K) { bc.getRange(row, 11, 1, 3).setValues([[_nowS, '', '']]); _kOut = _nowS; }
         else { bc.getRange(row, 12, 1, 2).setValues([['', '']]); }
         _lOut = ''; _mOut = '';
+      } else if (stage === 'taken' && batchId === STANDALONE_BATCH_ID && (String(_L == null ? '' : _L).trim() !== '' || String(_klm[2] == null ? '' : _klm[2]).trim() !== '') && _ssTakenGuardOn_()) {
+        // ★ v71 — 단독 오더 1차 완료를 이미 끝난 오더에 또 보냄: 아무것도 쓰지 않음(1차 시각 덮어쓰기·2차 완료 지우기 방지)
+        const _v2 = String(_klm[2] == null ? '' : _klm[2]).trim() !== '';
+        _pmMark_('done(skip)');
+        const _rDone = { ok: true, stage: _v2 ? 'verified' : 'taken', moved: true, alreadyDone: true, doneStage: _v2 ? 2 : 1, doneAt: _soAt_(_v2 ? _klm[2] : _L) };
+        if (data.mirrorLater) _rDone.mirrorInv = [String(invoice)]; // 화면이 응답을 놓쳐 다시 보낸 경우에도 상세 사본 갱신 요청이 나가게(v70 과 같은 취지)
+        return _rDone;
       } else if (stage === 'taken') {
         // ★ 파랑 — "패킹존으로 물리적으로 가져갔다"는 뜻. 검증 여부와 무관하게 클릭 한 번에 즉시 전환(원래 설계 그대로).
         //   여기로 다시 들어오면(주황에서 되돌아오는 경우 포함) 검증(M)은 초기화.
@@ -2115,6 +2254,8 @@ function setPackingMoved_bsCore_(data) {
     result = { ok: true, stage: stage, moved: stage !== 'none' };
     if (_alreadyVerified) { result.alreadyVerified = true; result.verifiedAt = _alreadyAt; } // ★ v48
     _pmMark_('bump');
+    // ★ v70 [B] Firestore 패킹 상태 문서는 캐시 목록에(잠금 안 — 다른 저장과 목록을 덮어쓰지 않게). 못 담으면 아래에서 예전처럼 시트 대기열.
+    if (packingDocForFirestore) { _pkqQueued = _pkqPush_(packingDocForFirestore); _pmMark_(_pkqQueued ? 'pkq' : 'pkq(no)'); }
   } catch (e) {
     result = { ok: false, error: String(e && e.message || e) };
   } finally {
@@ -2149,7 +2290,7 @@ function setPackingMoved_bsCore_(data) {
   // ★ 세션C 신규 — "①번 이중쓰기" 패턴을 setPackingMoved에도 동일하게 적용.
   //   구글시트(진짜 데이터)에는 이미 성공적으로 쓴 뒤이므로, 여기서 실패해도
   //   패킹존 이동 처리 결과 자체엔 전혀 영향이 없음(완전한 best-effort).
-  if (packingDocForFirestore && result && result.ok) {
+  if (packingDocForFirestore && result && result.ok && !_pkqQueued) { // ★ v70 — 캐시 목록에 담았으면 시트 대기열은 건너뜀
     try { queueFirestoreWrite_('packing', packingDocForFirestore); } catch (eFs) { /* 무시 — Firestore 이중쓰기는 best-effort */ }
     _pmMark_('queue');
   }
@@ -2350,7 +2491,8 @@ function _bsFlushPend_() {
 }
 // 쓰기 함수 감싸기: 끝나면(성공·실패·예외 모두) 기록해 둔 표시를 한 번에
 function _bsPW_(fn) { try { return fn(); } finally { _bsFlushPend_(); } }
-function _bsWA_(kinds, fn, clearIds) { try { return fn(); } finally { _bsFlushPend_(); try { if (typeof bsDirtyAll_ === 'function') bsDirtyAll_(kinds, clearIds); } catch (e) { /* 무시 */ } } }
+// ★ v70 — 줄 구조를 바꾸는 작업(배치 만들기·단독 오더·삭제·보관·복구·정리)은 모두 여기를 거침 → 시작·끝에 고객사 줄 번호 목록(_bcRowIdxClear_)을 지움
+function _bsWA_(kinds, fn, clearIds) { _bcRowIdxClear_(); try { return fn(); } finally { _bcRowIdxClear_(); _bsFlushPend_(); try { if (typeof bsDirtyAll_ === 'function') bsDirtyAll_(kinds, clearIds); } catch (e) { /* 무시 */ } } }
 /* ★ 2026-11-25 v59(속도 — TV 배치 사본의 '2차 검수 집계(bcAll)' 5~9초 튐) — _bsWA_ 와 똑같이 동작하되, 끝난 뒤
  *   '완료 배치별 2차 검수 집계'(obVI_v1_<배치> — _obVerifiedInfo_ 가 저장)를 새 BatchCustomers 전체 번호로 옮겨 적어 그대로 쓰게 함.
  *   쓰는 곳: 배치 만들기·단독 오더 추가·삭제(일괄) 4곳뿐 — 이 작업들은 BatchCustomers 에 '새 배치 줄 추가' 또는 '단독 오더(STANDALONE) 줄 추가·삭제'만 하고
@@ -2359,7 +2501,9 @@ function _bsWA_(kinds, fn, clearIds) { try { return fn(); } finally { _bsFlushPe
  *            ② 배치별 번호(bsV_bc_<배치>)는 그대로 서명에 남아, 그 배치 자체가 바뀌면 여전히 다시 집계 ③ STANDALONE·이번에 건드린 배치는 옮기지 않음
  *            ④ 무엇이든 실패하면 옮기지 않음 = 예전처럼 다시 집계(느릴 뿐 정확). */
 function _bsWAkeepVI_(kinds, fn, clearIds) {
+  _bcRowIdxClear_(); // ★ v70 — _bsWA_ 와 같은 이유
   try { return fn(); } finally {
+    _bcRowIdxClear_();
     _bsFlushPend_();
     let va0 = null;
     try { va0 = CacheService.getScriptCache().get('bsVA_bc'); } catch (eG) { va0 = null; } // 번호를 바꾸기 '바로 전'에 읽음(사이 틈 최소)
@@ -7098,6 +7242,7 @@ function archiveOldBatches_bsCore_(daysOld) {
   lock.waitLock(20000);
   const _slGate = (typeof ssSheetWriteGate_ === 'function' ? ssSheetWriteGate_(15000) : { ok: true, release: function () {} }); // ★ v56(11-20) — ScanLog·PackScanLog 줄을 붙이거나 지우거나 옮기므로 시트 동기화 게이트도 쥠(ScanStore v9g — 동기화가 문서 잠금 대신 이 게이트만 쥠)
   if (!_slGate.ok) { lock.releaseLock(); return { ok: false, error: '시트 동기화가 진행 중 — 다음 회차에 다시(아무것도 안 바뀜)' }; }
+  _bcRowIdxClear_(); // ★ v70 — 잠금 안에서 줄 번호 목록 지움(보관이 중간에 실패해 아래쪽에 옛 줄이 남아도, 이 잠금이 풀린 뒤 첫 저장이 전체를 다시 읽음)
   try {
     const cutoffMs = Date.now() - daysOld * 24 * 60 * 60 * 1000;
 
@@ -10242,7 +10387,73 @@ function fixPageRange_(raw) {
 //   박스 분실 시 CCTV 확인용. 인보이스당 1행만 유지하고 출력할 때마다 같은 행을 덮어써서
 //   항상 "마지막(최종) 출력 시각"만 남김. 서버 시간 기준(작업자 PC 시계와 무관).
 //   Pack Verify 총량/단독 슬립 출력에서만 호출됨. 실패해도 인쇄에는 영향 없음(클라이언트가 무시).
+// ★ v70 [C] — 공용 잠금(DocumentLock)을 쓰지 않음(12-17 15:41 이 기록이 잠금을 쥔 채 153.8초 멈춰 검수·패킹·오더 저장이 줄줄이 실패).
+//   비상 스위치: 스크립트 속성 SLIP_LOG_LOCK=1 → 아래 logSlipPrintLocked_(v69 와 글자 하나까지 같은 방식).
 function logSlipPrint(data) {
+  let _old = false;
+  try { _old = PropertiesService.getScriptProperties().getProperty('SLIP_LOG_LOCK') === '1'; } catch (e) { _old = false; }
+  return _old ? logSlipPrintLocked_(data) : logSlipPrintNoLock_(data);
+}
+/* ★ v70 [C] 잠금 없는 기록 — 같은 시트·같은 칸·같은 값.
+ *   있는 인보이스: 맨 아래부터 찾은 그 줄만 덮어씀(예전과 같은 3번의 쓰기). 같은 인보이스를 두 대가 동시에 찍으면 횟수가 1 덜 셀 수 있음(시각·작업자는 마지막 것).
+ *   새 인보이스: appendRow 한 번 — 구글이 줄 자리를 하나씩 정하므로, 다른 인보이스와 동시에 와도 서로 덮어쓰지 않음(예전 '마지막 줄+1' 계산을 잠금 없이 하면 덮어쓸 수 있어서 바꿈).
+ *     시각 앞의 ' 는 시트가 날짜로 바꾸지 않고 글자 그대로 두게 하는 표시(칸에는 보이지 않음 — 예전 '@' 서식과 같은 결과). 작업자 이름 맨 앞 = + - @ 처리는 예전과 같음.
+ *     같은 새 인보이스를 두 대가 동시에 찍으면 줄이 2개 생길 수 있음 → 다음 기록부터는 맨 아래 줄을 씀(예전 찾기 방식 그대로).
+ *   차례 지키기(검토 반영): 슬립 기록끼리만 캐시 표시(slipLogBusy_v1)로 한 번에 하나씩 — 앞 기록이 진행 중이면 최대 8초 기다리고, 그래도 안 끝나면
+ *     예전처럼 'busy'(화면은 무시하고 인쇄는 이미 끝남). 시트가 멈춘 순간에 슬립 기록 요청이 수십 개 쌓여 실행 한도를 차지하지 않게(예전 8초 포기와 같은 효과).
+ *     이 표시는 공용 잠금과 무관 → 검수·패킹·오더 저장을 막지 않음. 표시가 3분 넘게 남아 있으면 멈춘 것으로 보고 무시. 캐시 장애면 표시 없이 진행. */
+var SLIP_BUSY_KEY_ = 'slipLogBusy_v1';
+function logSlipPrintNoLock_(data) {
+  const invoice = String((data && data.invoice) || '').trim();
+  if (!invoice) return { ok: false, error: 'invoice required' };
+  const type = (data.type === 'standalone') ? 'Standalone' : 'Total';
+  const batchId = String(data.batchId || '');
+  const worker = String(data.worker || '').replace(/^[=+\-@]/, "'$&").slice(0, 60);
+  let _c = null, _stamp = '';
+  try {
+    _c = CacheService.getScriptCache();
+    const _t0 = Date.now();
+    for (;;) {
+      const cur = _c.get(SLIP_BUSY_KEY_);
+      const at = cur ? Number(String(cur).split('|')[0]) : 0;
+      if (!cur || !(at > 0) || Date.now() - at > 180000) break;
+      if (Date.now() - _t0 >= 8000) return { ok: false, error: 'busy' };
+      Utilities.sleep(250);
+    }
+    _stamp = Date.now() + '|' + Math.random().toString(36).slice(2, 8);
+    _c.put(SLIP_BUSY_KEY_, _stamp, 300);
+  } catch (eB) { _stamp = ''; }
+  try {
+    const sh = ensureBatchSheet_('SlipPrintLog', ['Invoice', 'Type', 'BatchId', 'LastPrintedAt', 'PrintedBy', 'PrintCount']);
+    const now = batchNow_();
+    const last = sh.getLastRow();
+    let row = 0, count = 0;
+    if (last >= 2) {
+      const inv = sh.getRange(2, 1, last - 1, 1).getDisplayValues();
+      for (let i = inv.length - 1; i >= 0; i--) {
+        if (String(inv[i][0]).trim().replace(/^'/, '') === invoice) { row = i + 2; break; } // ' 가 글자로 남은 경우도 같은 인보이스로
+      }
+      if (row) count = Number(sh.getRange(row, 6).getValue()) || 0;
+    }
+    count += 1;
+    if (row) {
+      const rng = sh.getRange(row, 1, 1, 6);
+      rng.setNumberFormat('@');
+      rng.setValues([[invoice, type, batchId, now, worker, String(count)]]);
+      sh.getRange(row, 6).setNumberFormat('0').setValue(count);
+    } else {
+      const _txt = function (v) { return v === '' ? '' : "'" + v; }; // 글자 그대로(빈 칸은 빈 칸)
+      sh.appendRow([_txt(invoice), type, _txt(batchId), _txt(now), _txt(worker), count]);
+    }
+    return { ok: true, printedAt: now, count: count };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  } finally {
+    if (_stamp) { try { if (_c.get(SLIP_BUSY_KEY_) === _stamp) _c.remove(SLIP_BUSY_KEY_); } catch (eR) { /* 무시 — 3분 뒤 자동으로 무시됨 */ } }
+  }
+}
+// v69 그대로(비상 스위치 SLIP_LOG_LOCK=1 일 때만 사용)
+function logSlipPrintLocked_(data) {
   const invoice = String((data && data.invoice) || '').trim();
   if (!invoice) return { ok: false, error: 'invoice required' };
   const type = (data.type === 'standalone') ? 'Standalone' : 'Total';
