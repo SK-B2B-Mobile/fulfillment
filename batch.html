@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v58-1217">
+<meta name="sk-build" content="v59-1218">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -653,6 +653,7 @@ main{padding:24px; max-width:1400px; margin:0 auto; width:100%;}
 .pv-line-info{flex:1; min-width:0; overflow:hidden;}
 .pv-line-name{font-size:14px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
 .pv-line-meta{font-family:var(--mono); font-size:11px; color:var(--text-dim); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+/* ★ 2026-12-18 v59 — 단독 1차 검수(Step 04): 이미 1차(또는 2차까지) 끝난 오더는 완료 버튼을 누를 수 없게 하고 완료 상태·시각을 버튼에 글자로 표시(짝: BatchPicking v71 — 서버도 같은 요청을 막음). */
 /* ★ 2026-12-17 v58 — 스캔 디바이스(좁은 화면)에서 Pack Verify 상품 줄 둘째 줄(SKU · Barcode · Box ✎)이 한 줄 고정+말줄임이라
    맨 끝의 박스 번호 수정 버튼(Box 2 ✎)이 '…' 뒤로 잘려 안 보이던 문제(v57 에서 화면이 옆으로 넓어지지 않게 막으면서 드러남).
    820px 이하에서만 둘째 줄을 여러 줄로 허용 → 버튼이 다음 줄로 내려와 보임. 버튼 글자는 쪼개지지 않게, 누르기 쉽게 조금 크게.
@@ -693,6 +694,9 @@ main{padding:24px; max-width:1400px; margin:0 auto; width:100%;}
 .pv-print-menu button:hover{background:var(--surface3);}
 .pv-btn-complete{background:var(--purple); color:#fff;}
 .pv-btn-complete:disabled{opacity:0.35; cursor:not-allowed;}
+/* ★ v59 — 1차 검수가 이미 끝난 오더: 누를 수 없게 + 상태를 글자로(흐리게 숨기지 않고 또렷하게) */
+.pv-btn-complete.ss-done:disabled{opacity:1; background:transparent; color:#7DD3FC; border:1.5px dashed #3EB8F5; font-weight:800;}
+.pv-btn-complete.ss-done.ss-done2:disabled{color:#C4B5FD; border-color:#A78BFA;}
 .pv-btn-force{background:none; border:1px dashed rgba(239,68,68,0.5) !important; color:var(--red); font-size:10.5px !important; font-weight:600 !important; flex:0 0 auto !important; padding:14px 12px !important;}
 .pv-history-toggle{font-size:11px; color:var(--text-dim); cursor:pointer; text-decoration:underline; margin:10px 0 8px;}
 .pv-history-row{font-family:var(--mono); font-size:10.5px; color:var(--text-dim); padding:4px 0; display:flex; justify-content:space-between; border-bottom:1px solid var(--border2);}
@@ -10422,6 +10426,8 @@ async function populateSsInvoiceSelect(){
   const picker = document.querySelector('#v-standalone-scan .pv-invoice-picker');
   if(!sel) return;
   await fetchStandaloneOrders();
+  // ★ v59 — 열어 둔 오더가 그 사이 다른 기기에서 완료됐으면 버튼도 바로 잠금(목록을 새로 받은 김에)
+  try { if(_ssInvoice && _ssStateInv === _ssInvoice && _ssState) _ssApplyDoneBtn_(!_ssState.complete || (typeof _icBusy_ === 'function' && _icBusy_('ss', _ssInvoice))); } catch(eDn){}
   // 1차 검수 대상 = 아직 패킹존 이동(파랑) 표시 안 된 것들
   const candidates = _standaloneOrders.filter(o => !o.takenOut && !(typeof _icBusy_ === 'function' && _icBusy_('ss', o.invoice))); // ★ v24 — 저장 중인 오더는 빼 둠(실패하면 다시 나옴)
   _ssCandidates = candidates; // 검색창이 재사용할 수 있게 저장해둠
@@ -10693,7 +10699,7 @@ async function onSsInvoiceChange(){
   const input = document.getElementById('ssScanInput');
   input.disabled = false;
   input.placeholder = '바코드를 스캔하세요...';
-  document.getElementById('ssCompleteBtn').disabled = true;
+  _ssApplyDoneBtn_(true); // ★ v59 — 불러오는 동안은 잠금(이전 오더의 '완료됨' 글자가 남지 않게, 이 오더 기준으로 다시 그림)
   document.getElementById('ssLines').innerHTML = '<div class="empty-log">불러오는 중...</div>';
   await refreshSsState();
   input.value = '';
@@ -10727,7 +10733,7 @@ function renderSsBody(){
   if(ssSkuEl) ssSkuEl.textContent = `${ssDoneSku} / ${ssTotalSku}`;
   try { _ssUpdateResetBtn_(); } catch(eRb){ /* 버튼 표시 실패는 검수에 영향 없음 */ }
   document.getElementById('ssProgressBar').style.width = pct + '%';
-  document.getElementById('ssCompleteBtn').disabled = !st.complete || (typeof _icBusy_ === 'function' && _icBusy_('ss', _ssInvoice)); // ★ v24
+  _ssApplyDoneBtn_(!st.complete || (typeof _icBusy_ === 'function' && _icBusy_('ss', _ssInvoice))); // ★ v24 · v59 — 이미 끝난 오더는 항상 잠금
 
   // ★ 2026-09-03 신규(현장 지적) — SKU가 많을 때(예: 174종) 스캔할 항목을 찾으려고
   //   매번 아래로 스크롤해야 하는 불편 해결. "미완료(안 된 것)"를 위로, "완료"는
@@ -11395,6 +11401,37 @@ setInterval(function(){
   } catch(e){}
 }, 1000);
 
+
+// ★ 2026-12-18 v59 신규(현장 요청 · 시뮬레이션 승인) — 1차 검수가 이미 끝난 오더(검색으로 다시 연 경우 등)는
+//   "1차 검수 완료 · 패킹존 이동 표시" 버튼을 누를 수 없게 하고, 버튼 자리에 완료 상태를 글자로 보여 줌.
+//   (다시 누르면 서버가 1차 시각을 덮어쓰고, 2차 검증완료 기록까지 지워 "2차 검증 대기"로 되돌리던 문제 방지 — 서버도 같이 막음)
+var SS_BTN_LABEL = '✓ 1차 검수 완료 · 패킹존 이동 표시';
+function _ssAtMs_(v){ const m = String(v || '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):?(\d{2})?/); return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)).getTime() : 0; }
+function _ssFmtAt_(v){ const m = String(v || '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/); return m ? (m[2] + '/' + m[3] + ' ' + m[4] + ':' + m[5]) : ''; }
+function _ssDoneInfo_(inv){
+  if(!inv) return null;
+  const o = (_standaloneOrders || []).find(x => x.invoice === inv);
+  if(!o) return null;
+  if(o.packVerified) return { stage: 2, at: _ssFmtAt_(o.verifiedAt) };
+  if(o.takenOut) return { stage: 1, at: _ssFmtAt_(o.takenAt) };
+  return null;
+}
+function _ssApplyDoneBtn_(otherwiseDisabled){
+  const cb = document.getElementById('ssCompleteBtn');
+  if(!cb) return;
+  const d = _ssDoneInfo_(_ssInvoice);
+  cb.classList.toggle('ss-done', !!d);
+  cb.classList.toggle('ss-done2', !!(d && d.stage === 2));
+  if(d){
+    cb.disabled = true;
+    cb.textContent = d.stage === 2
+      ? ('✓ 2차 검증까지 완료됨' + (d.at ? ' · ' + d.at : ''))
+      : ('✓ 1차 검수 완료됨' + (d.at ? ' · ' + d.at : '') + ' — 다음: 단독 Pack Verify(2차)');
+  } else {
+    cb.disabled = !!otherwiseDisabled;
+    if(cb.textContent !== SS_BTN_LABEL && !/saving/i.test(cb.textContent)) cb.textContent = SS_BTN_LABEL;
+  }
+}
 async function completeSsInspection(){
   if(!_ssInvoice) return;
   const inv = _ssInvoice;
@@ -11402,6 +11439,7 @@ async function completeSsInspection(){
   if(_ssScanBusy || _ssScanQueue.length){ alert('Scans are still saving — wait a moment, then press complete again.'); return; } // ★ v24 — 남은 스캔이 이 오더로 저장된 뒤에만
   const btn = document.getElementById('ssCompleteBtn');
   if(btn.disabled) return;
+  { const _d = _ssDoneInfo_(inv); if(_d){ showSsMsg({ kind: 'ok', icon: 'ℹ', title: inv + ' — 이미 ' + (_d.stage === 2 ? '2차 검증까지' : '1차 검수') + ' 완료된 오더입니다' + (_d.at ? ' (' + _d.at + ')' : ''), sub: '기록은 바꾸지 않았습니다' }); _ssApplyDoneBtn_(true); return; } } // ★ v59
   const worker = currentSsWorker();
   // ★ v24 — 화면은 즉시: 패널을 닫고 목록에서 뺌(저장 중 표시). 저장은 바로 서버로.
   btn.disabled = true;
@@ -11409,7 +11447,16 @@ async function completeSsInspection(){
   showSsMsg('✓ 1차 검수 완료 — 저장 중… 다음 오더를 바로 시작하세요.', 'ok');
   _icStart_({ kind: 'ss', inv, what: '1st inspection',
     run: () => gasCallWithRetry('setPackingMoved', { batchId: STANDALONE_BATCH_ID, invoice: inv, stage: 'taken', worker }),
-    onOk: () => {
+    onOk: (res) => {
+      // ★ v59 — 서버(v71)가 '이미 완료'로 아무것도 바꾸지 않음. 단, 방금(3분 안) 1차 완료된 것이면 이 버튼의 첫 요청이 저장된 뒤
+      //   응답만 늦어 자동 재시도된 경우 → 평소처럼 '저장됨'으로 보여 줌(기록은 첫 요청 그대로).
+      const _recent = res && res.alreadyDone && res.doneStage === 1 && Math.abs(Date.now() - _ssAtMs_(res.doneAt)) < 180000;
+      if(res && res.alreadyDone && !_recent){
+        const _at = _ssFmtAt_(res.doneAt);
+        if(!_ssInvoice || _ssInvoice === inv) showSsMsg({ kind: 'ok', icon: 'ℹ', title: inv + ' — 이미 ' + (res.doneStage === 2 ? '2차 검증까지' : '1차 검수') + ' 완료된 오더입니다' + (_at ? ' (' + _at + ')' : ''), sub: '기록은 바꾸지 않았습니다' });
+        populateSsInvoiceSelect().catch(() => {});
+        return;
+      }
       if(!_ssInvoice || _ssInvoice === inv) showSsMsg('✓ 1차 검수 완료 — 저장됨. 이제 "단독 Pack Verify"에서 2차 검증할 수 있습니다.', 'ok');
       populateSsInvoiceSelect().catch(() => {});
     },
