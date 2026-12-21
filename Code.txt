@@ -5,6 +5,12 @@
  * - 헤더 이름 가변(대소문자/공백/특수문자)에도 안전
  * - Amount 저장 수정 (2026-02-19)
  * - 출고 예정 대시보드 (getShipSchedule) 추가 (2026-05-28)
+ * - ★ 2026-12-21 v63(기준 v62): 측정만(7-3) — 저장마다 '문서 잠금을 기다린 시간'과 '잠금을 쥐고 있던 시간'을 요청 종류별·시간대별로 셈.
+ *     잠금을 얻는 곳(LockService 문서 잠금)을 _docLock_() 로 바꿈 — 똑같이 잠그고 풀되 시간만 잼(응답·시트·잠금 순서 그대로).
+ *     1분 트리거(ScanStore·FirestoreSync 등)가 잠금을 쥔 시간도 함수 이름별로 셈. 버전 올림(캐시 비움) 횟수도 함께.
+ *     보기: 편집기에서 showSaveTiming(). 비상: 스크립트 속성 RQT_OFF=1 → 재지 않음(잠금은 원래 그대로).
+ *     짝: BatchPicking v72 · FirestoreSync v8z6 · ScanStore v10c (각 파일은 Code 가 옛 버전이어도 예전처럼 동작).
+ * - ★ 2026-12-17 v62(기준 v61): 진단만 — TV 직접 조회(getUnfulfilledSkuAlerts·getSlotProgress)가 어느 배치를 묻는지 캐시에 셈(showDirectCallerBatches). 응답·시트 변화 없음.
  * - ★ 2026-12-11 v61(기준 v60): 5단계 5-B1b — ① 새 요청 publishPickersMirror 연결(BatchPicking v66). ② 요청 수 집계(시간대별·요청 종류별, 대략값):
  *     doGet·doPost 마다 캐시에 +1, 시간이 바뀌면 지난 1시간 합계를 기록(최근 72시간 보관). 편집기에서 showRequestStats() 로 확인. 시트는 건드리지 않음.
  * - ★ 2026-12-07 v60(기준 v59): 5단계 5-A 짝 — fbToken(50분마다)이 로그인 세션을 6시간 연장(화면을 쓰는 동안 세션이 끊기지 않게). 그 밖은 v59 와 같음.
@@ -156,6 +162,7 @@ function checkFastDate() {
 const PROP = PropertiesService.getScriptProperties();
 
 function _nowVer_() {
+  try { if (__RQ__) __RQ__.b++; } catch (eRq) { /* ★ v63 측정 — 버전 올림 횟수 */ }
   return String(Date.now());
 }
 
@@ -590,10 +597,148 @@ function showUpsertTiming() {
   Logger.log(v);
   return v;
 }
+
+/* ★ 2026-12-21 v63 — 측정(7-3): 문서 잠금 대기·보유 시간, 버전 올림 횟수를 요청 종류별·시간대별로.
+ *   _docLock_() 는 LockService.getDocumentLock() 과 똑같은 잠금을 돌려주는 얇은 껍데기 — waitLock/tryLock/releaseLock/hasLock 그대로 넘기고 시간만 잼.
+ *   기록은 캐시('rqt_시간', 6시간)에만, 시간이 바뀌면 지난 1시간 요약 한 줄을 속성 reqTimeHist 에(최근 약 24시간·8KB). 실패해도 무시(요청 결과 영향 없음).
+ *   요청이 아닌 실행(1분 트리거 등)은 잠금을 다 풀 때 맨 바깥 함수 이름으로 기록(앞에 '⏱').
+ *   비상: 스크립트 속성 RQT_OFF=1 → 껍데기 없이 원래 잠금 그대로, 기록 안 함. */
+var __RQ__ = null;
+var __RQT_OFF__ = null;
+function _rqtOff_() {
+  if (__RQT_OFF__ === null) { try { __RQT_OFF__ = (PropertiesService.getScriptProperties().getProperty('RQT_OFF') === '1'); } catch (e) { __RQT_OFF__ = false; } }
+  return __RQT_OFF__;
+}
+function _rqBegin_(kind, op) { __RQ__ = { k: kind, op: String(op || '') || '?', w: 0, n: 0, f: 0, t: 0, h: 0, d: 0, at: 0, b: 0, trig: false }; }
+function _rqTrigName_() {
+  let _lim = null;
+  try {
+    try { _lim = Error.stackTraceLimit; Error.stackTraceLimit = 60; } catch (eL) { _lim = null; } // 깊은 호출에서도 맨 바깥(트리거) 함수까지 보이게
+    const names = String(new Error().stack || '').split('\n').map(function (x) { const m = x.match(/at\s+([A-Za-z0-9_$.]+)\s*\(([^():\/]+):\d+:\d+\)/); return m ? m[1].split('.').pop() : ''; }) // 스크립트 파일 안의 함수만(예: at flushX (ScanStore:12:3))
+      .filter(function (x) { return x && x !== '_rqTrigName_' && x !== '_rqCtx_' && x !== '_docLock_' && x !== 'waitLock' && x !== 'tryLock'; });
+    return names.length ? names[names.length - 1] : 'trigger';
+  } catch (e) { return 'trigger'; }
+  finally { try { if (_lim !== null) Error.stackTraceLimit = _lim; } catch (eL2) { /* 무시 */ } }
+}
+function _rqCtx_() {
+  if (!__RQ__) { _rqBegin_('TRIG', _rqTrigName_()); __RQ__.trig = true; }
+  return __RQ__;
+}
+function _docLock_() {
+  const l = LockService.getDocumentLock();
+  if (_rqtOff_()) return l;
+  let got = false;
+  const onGot = function (t0) {
+    try { const r = _rqCtx_(); r.w += Date.now() - t0; r.n++; if (r.d === 0) r.at = Date.now(); r.d++; } catch (e) { /* 무시 */ }
+    got = true;
+  };
+  return {
+    waitLock: function (ms) {
+      const t0 = Date.now();
+      try { const v = l.waitLock(ms); onGot(t0); return v; }
+      catch (e) { try { const r = _rqCtx_(); r.w += Date.now() - t0; r.f++; } catch (e2) { /* 무시 */ } throw e; }
+    },
+    tryLock: function (ms) {
+      const t0 = Date.now();
+      const v = l.tryLock(ms);
+      if (v) onGot(t0); else { try { const r = _rqCtx_(); r.w += Date.now() - t0; r.t++; } catch (e2) { /* 무시 */ } }
+      return v;
+    },
+    releaseLock: function () {
+      const v = l.releaseLock();
+      if (got) {
+        got = false;
+        try {
+          const r = __RQ__;
+          if (r && r.d > 0) { r.d--; if (r.d === 0 && r.at) { r.h += Date.now() - r.at; r.at = 0; if (r.trig) { _rqtNote_(r, 0); __RQ__ = null; } } }
+        } catch (e) { /* 무시 */ }
+      }
+      return v;
+    },
+    hasLock: function () { return l.hasLock(); }
+  };
+}
+// 요청이 끝날 때(doGet/doPost finally) 또는 트리거가 잠금을 다 풀 때 1번: 캐시에 [건수, 총ms, 최대ms, 잠금대기ms, 대기초과, 잠금보유ms, 버전올림, tryLock 못잡음]
+function _rqtNote_(r, ms) {
+  try {
+    if (!r) return;
+    if (!r.trig && !r.n && !r.b && !r.t && !r.f && ms < 3000) return; // 잠금도 안 쓰고 3초 안에 끝난 조회는 기록 안 함(설정 읽기도 안 함 — 평소 비용 0)
+    if (_rqtOff_()) return;
+    if (r.at) { r.h += Date.now() - r.at; r.at = 0; } // 응답 때까지 안 풀린 잠금(실행이 끝나면 풀림)
+    const c = CacheService.getScriptCache();
+    const h = _reqHourKey_();
+    const k = 'rqt_' + h;
+    let o = {}; try { o = JSON.parse(c.get(k) || '{}') || {}; } catch (eP) { o = {}; }
+    const key = (r.trig ? '⏱' : (r.k + ':')) + String(r.op).slice(0, 40);
+    if (!(key in o) && Object.keys(o).length >= 90) return; // 크기 제한
+    const a = o[key] || [0, 0, 0, 0, 0, 0, 0, 0];
+    const tot = r.trig ? r.h : ms;
+    a[0]++; a[1] += tot; a[2] = Math.max(a[2], tot); a[3] += r.w; a[4] += r.f; a[5] += r.h; a[6] += r.b; a[7] += r.t;
+    o[key] = a;
+    c.put(k, JSON.stringify(o), 21600);
+    if (!r.trig) _rqtArchive_(c, h); // 트리거 안에서는 요약을 남기지 않음(그 실행이 쥔 스크립트 잠금을 건드리지 않게)
+  } catch (e) { /* 무시 */ }
+}
+function _rqtFmtHour_(h, o, top) {
+  const ks = Object.keys(o || {}).sort(function (x, y) { return (o[y][1] || 0) - (o[x][1] || 0); });
+  let lockAll = 0; ks.forEach(function (k) { lockAll += (o[k][5] || 0); });
+  const parts = ks.slice(0, top).map(function (k) { const a = o[k]; return k + ' ' + a[0] + '건 총' + Math.round(a[1] / 1000) + 's 대기' + Math.round(a[3] / 1000) + 's 보유' + Math.round(a[5] / 1000) + 's' + (a[4] ? ' 초과' + a[4] : ''); });
+  return h + ' | 잠금 보유 합계 ' + Math.round(lockAll / 1000) + 's | ' + parts.join(' ; ');
+}
+function _rqtArchive_(c, h) {
+  try {
+    const lastH = c.get('rqt_last');
+    if (lastH === h) return;
+    if (!lastH) { c.put('rqt_last', h, 21600); return; }
+    const lock = LockService.getScriptLock();
+    if (lock.hasLock()) return; // 이미 이 실행이 쥔 잠금이면 손대지 않음(풀어 버리지 않게)
+    if (!lock.tryLock(0)) return;
+    try {
+      const pr = PropertiesService.getScriptProperties();
+      const arr = String(pr.getProperty('reqTimeHist') || '').split('\n').filter(Boolean);
+      if (!arr.some(function (l) { return l.indexOf(lastH + ' ') === 0; })) {
+        let o = {}; try { o = JSON.parse(c.get('rqt_' + lastH) || '{}') || {}; } catch (eP) { o = {}; }
+        arr.push(_rqtFmtHour_(lastH, o, 5));
+        let txt = arr.slice(-48).join('\n');
+        while (txt.length > 8000) { const i = txt.indexOf('\n'); if (i < 0) { txt = txt.slice(-8000); break; } txt = txt.slice(i + 1); }
+        pr.setProperty('reqTimeHist', txt);
+      }
+      c.put('rqt_last', h, 21600);
+    } finally { lock.releaseLock(); }
+  } catch (e) { /* 무시 */ }
+}
+/** 편집기에서 실행: 저장이 왜 느린지 — 요청 종류별 '잠금 대기'·'잠금 보유' 시간(최근 6시간 자세히 + 지난 기록 요약). */
+function showSaveTiming() {
+  const c = CacheService.getScriptCache();
+  const L = ['=== 저장 시간 측정 (Code v63) — 단위: 초 ===',
+    '읽는 법: 대기=문서 잠금을 기다린 시간(다른 저장이 쥐고 있어서), 보유=잠금을 쥐고 있던 시간(이 동안 다른 저장은 모두 기다림), 초과=잠금 대기 시간 초과로 실패, 버전=캐시 비움 횟수',
+    '         ⏱ 로 시작하는 줄 = 요청이 아닌 실행(1분 트리거 등)이 잠금을 쥔 시간 — 이 줄의 \'건\' 은 잠금을 잡았다 푼 횟수',
+    '         (바쁜 시간엔 동시에 끝난 요청끼리 기록이 겹쳐 건수가 조금 적게 나올 수 있음 — 비율·큰 값 위주로 보기)'];
+  const hist = String(PropertiesService.getScriptProperties().getProperty('reqTimeHist') || '').split('\n').filter(Boolean);
+  if (hist.length) { L.push('--- 지난 시간 요약(잠금 보유가 큰 순서는 아님 · 총시간 큰 5개) ---'); hist.forEach(function (l) { L.push(l); }); }
+  for (let i = 5; i >= 0; i--) {
+    const h = _reqHourKey_(new Date(Date.now() - i * 3600000));
+    let o = {}; try { o = JSON.parse(c.get('rqt_' + h) || '{}') || {}; } catch (eP) { o = {}; }
+    const ks = Object.keys(o);
+    if (!ks.length) continue;
+    let lockAll = 0; ks.forEach(function (k) { lockAll += (o[k][5] || 0); });
+    L.push('--- ' + h + (i === 0 ? ' (진행 중)' : '') + ' · 잠금 보유 합계 ' + (lockAll / 1000).toFixed(0) + 's (3600s 중) — 잠금 보유 큰 순서 ---');
+    ks.sort(function (x, y) { return (o[y][5] - o[x][5]) || (o[y][1] - o[x][1]); }).slice(0, 25).forEach(function (k) {
+      const a = o[k], n = a[0] || 1;
+      L.push('  ' + k + ' : ' + a[0] + '건 | 평균 ' + (a[1] / n / 1000).toFixed(1) + ' 최대 ' + (a[2] / 1000).toFixed(1) +
+        ' | 대기 평균 ' + (a[3] / n / 1000).toFixed(1) + ' | 보유 합계 ' + (a[5] / 1000).toFixed(0) + ' 평균 ' + (a[5] / n / 1000).toFixed(1) +
+        (a[4] ? ' | 초과 ' + a[4] : '') + (a[7] ? ' | 못잡음 ' + a[7] : '') + (a[6] ? ' | 버전 ' + a[6] : ''));
+    });
+  }
+  if (L.length <= 3 + (hist.length ? hist.length + 1 : 0)) L.push('(아직 기록 없음 — 배포 후 저장이 몇 건 쌓이면 다시 실행)');
+  Logger.log(L.join('\n'));
+  return L.join('\n');
+}
 function doGet(e) {
   const t0 = Date.now();
   const op = (e && e.parameter && e.parameter.op || '').toString();
   __cb__ = String(((e && e.parameter) || {}).callback || '');
+  _rqBegin_('GET', op); // ★ v63 측정
   let _out = null;
   try {
     _out = doGet_core_(e);
@@ -605,7 +750,39 @@ function doGet(e) {
     const _ms = Date.now() - t0;
     _noteSlowReq_('GET', op + (_ms >= 5000 ? _slowReqTag_(_out) : ''), _ms);
     _reqCount_('GET', op); // ★ v61 — 요청 수 집계(대략)
+    try { const _r = __RQ__; __RQ__ = null; _rqtNote_(_r, _ms); } catch (eRq) { /* ★ v63 측정 */ }
+    if (op === 'getUnfulfilledSkuAlerts' || op === 'getSlotProgress') _reqCountBatch_(op, ((e && e.parameter) || {}).batchId); // ★ v62 — 진단: TV 직접 조회가 어느 배치를 묻는지
   }
+}
+/* ★ 2026-12-17 v62 — 진단(7-1 후속): 사본을 두고도 TV가 서버에 직접 묻는 화면 찾기.
+ *   getUnfulfilledSkuAlerts·getSlotProgress 요청만, 응답이 나간 뒤 캐시에 '시간|요청|배치' 별로 +1(6시간 보관). 시트·속성에 쓰지 않음, 응답 내용 그대로.
+ *   보기: showDirectCallerBatches (열린 배치=서버가 사본을 쓰는 배치인지 함께 표시). 실패는 무시. */
+function _reqCountBatch_(op, batchId) {
+  try {
+    const c = CacheService.getScriptCache();
+    const k = 'rqb_' + _reqHourKey_();
+    let o = {}; try { o = JSON.parse(c.get(k) || '{}') || {}; } catch (eP) { o = {}; }
+    const key = String(op) + '@' + (String(batchId || '').slice(0, 40) || '(없음)');
+    if (!(key in o) && Object.keys(o).length >= 60) return; // 크기 제한
+    o[key] = (o[key] || 0) + 1;
+    c.put(k, JSON.stringify(o), 21600);
+  } catch (e) { /* 무시 */ }
+}
+/** 편집기에서 실행: 최근 6시간, TV 직접 조회(미배분 알림·슬롯 진행)가 어느 배치를 몇 번 물었는지 */
+function showDirectCallerBatches() {
+  const c = CacheService.getScriptCache();
+  let open = {};
+  try { (getOpenBatches().batches || []).forEach(function (b) { open[b.batchId] = true; }); } catch (e) { /* 무시 */ }
+  const lines = ['=== TV 직접 조회 — 배치별 (최근 6시간) · [열림]=서버가 사본을 쓰는 배치 ==='];
+  for (let i = 5; i >= 0; i--) {
+    const h = _reqHourKey_(new Date(Date.now() - i * 3600000));
+    let o = {}; try { o = JSON.parse(c.get('rqb_' + h) || '{}') || {}; } catch (eP) { o = {}; }
+    const ks = Object.keys(o).sort(function (a, b) { return o[b] - o[a]; });
+    lines.push(h + (ks.length ? '' : ' (기록 없음)'));
+    ks.forEach(function (k) { const b = k.split('@')[1]; lines.push('   ' + k + ' = ' + o[k] + (open[b] ? ' [열림]' : ' [열린 배치 아님]')); });
+  }
+  Logger.log(lines.join('\n'));
+  return lines.join('\n');
 }
 /* ★ 2026-12-11 v61 — 요청 수 집계(5-B 효과 측정용). 응답이 나간 뒤 finally 에서 캐시에 +1 만 함(실패해도 무시, 요청 결과에 영향 없음).
  *   동시에 들어온 요청끼리 덮어쓸 수 있어 '대략값'(조금 적게 셀 수 있음). 시간이 바뀌면 지난 1시간 합계를 스크립트 속성 'reqHist' 에 한 줄로 남김(최근 72줄). */
@@ -1016,6 +1193,7 @@ function doPost(e) {
   let op0 = '';
   try { op0 = String((e && e.parameter && e.parameter.op) || ''); } catch (e0) {}
   __cb__ = '';
+  _rqBegin_('POST', op0); // ★ v63 측정(본문 op 는 아래에서 채움)
   let _out = null;
   try {
     _out = doPost_core_(e);
@@ -1027,6 +1205,7 @@ function doPost(e) {
     const _ms = Date.now() - t0;
     _noteSlowReq_('POST', op0 + (_ms >= 5000 ? _slowReqTag_(_out) : ''), _ms); // ★ v47 — 실패 표시
     _reqCount_('POST', op0); // ★ v61 — 요청 수 집계(대략)
+    try { const _r = __RQ__; __RQ__ = null; _rqtNote_(_r, _ms); } catch (eRq) { /* ★ v63 측정 */ }
   }
 }
 function doPost_core_(e) {
@@ -1044,6 +1223,7 @@ function doPost_core_(e) {
       data = e && e.parameter ? e.parameter : {};
     }
   }
+  try { if (__RQ__ && op && __RQ__.op !== op) __RQ__.op = op; } catch (eRq) { /* ★ v63 측정 — 본문 op */ }
 
   // ★★★ upsertJob: upsertJob_mergeText_ 함수로 통합 처리 ★★★
   if (op === 'upsertJob') {
@@ -1475,7 +1655,7 @@ function updateOrderMethod(data) {
     //   "영업팀이 처음에 뭐라고 했었는지"를 계속 추적할 수 있게 함.
     const existingOrig = iOrig ? String(ctx.rowVals[iOrig - 1] || '').trim() : '';
 
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     mark('lock');
     try {
@@ -1682,7 +1862,7 @@ function updatePaymentStatus(data) {
     // ★ 컬럼을 못 찾으면 조용히 성공 처리하지 않고 명확한 오류(과거 "거짓 성공" 사고 방지)
     if (!iStatus) return { ok: false, error: 'PaymentStatus 컬럼을 찾지 못했습니다(서버 설정 오류) — 관리자에게 문의하세요' };
 
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     mark('lock');
     try {
@@ -1759,7 +1939,7 @@ function ensurePuTkBoxQtyCol_(sh) {
     // ★ 2026-10-02 긴급 수정 — ensureSalesConfirmCol_과 동일한 이유로, 컬럼을
     //   새로 만드는 순간에만 짧게 락을 걸고 재확인(double-check)해서 중복 컬럼
     //   생성 경쟁 상태를 방지.
-    const colLock = LockService.getDocumentLock();
+    const colLock = _docLock_();
     colLock.waitLock(15000);
     try {
       cols = _scanPuTkBoxQtyCols_(sh);
@@ -1842,7 +2022,7 @@ function setPuTkBoxQty(data) {
       return { ok: false, error: 'PU & TK 오더만 박스 수량을 관리합니다' };
     }
 
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     mark('lock');
     let atRaw = '';
@@ -2001,7 +2181,7 @@ function toHHmm_(v) {
 function upsertJob_mergeText_(job) {
   if (!job || !job.invoice) return { ok: false, error: 'invoice required' };
 
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(15000);
   _ujtMark_('lock'); // ★ v52 — 시간 기록(기록만)
 
@@ -2455,7 +2635,7 @@ function setPickerColors_(obj) {
 }
 
 function setArchived_(invoice, archived) {
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(15000);
   try {
     const sh = SHEET_();
@@ -2524,7 +2704,7 @@ function setManualPackingMoved(data) {
     mark('row');
 
     let skipNow = false;
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     mark('lock');
     try {
@@ -2656,7 +2836,7 @@ function setVerifySkip(data) {
 
     // 실제로 써야 할 때만 컬럼을 만듦(시트가 용량 한계에 가까우므로 불필요한 컬럼 추가 방지)
     if (!cols.f || !cols.b || !cols.r) {
-      const lk0 = LockService.getDocumentLock();
+      const lk0 = _docLock_();
       lk0.waitLock(15000);
       try { ensureVerifySkipCol_(sh); }
       catch (eCol) {
@@ -2670,7 +2850,7 @@ function setVerifySkip(data) {
     if (!cols.f || !cols.b || !cols.r) return { ok: false, error: 'VerifySkip columns unavailable (server setup)' };
 
     const skippedAt = skip ? nowLocal_() : '';
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     try {
       _writeRowCells_(sh, ctx.row, [
@@ -3613,7 +3793,7 @@ function saveInspection(data) {
         && (typeof _inspMlOn_ !== 'function' || _inspMlOn_())) ? __INSP_ML_ : null; // ★ v57 — 비상 끄기(INSP_ML_OFF=1)를 여기서 확인(03 스캔은 완료 순간에만 읽음)
       // 검토 반영 — '다시 만들 것' 목록은 다른 저장과 겹치면 서로 지울 수 있어 짧게 잠금 안에서 표시. 잠금을 3초 안에 못 잡으면 예전처럼 바로 계산.
       var _mlLock = null;
-      if (_ml) { try { _mlLock = LockService.getDocumentLock(); if (!_mlLock.tryLock(3000)) { _mlLock = null; _ml = null; } } catch (eL) { _mlLock = null; _ml = null; } }
+      if (_ml) { try { _mlLock = _docLock_(); if (!_mlLock.tryLock(3000)) { _mlLock = null; _ml = null; } } catch (eL) { _mlLock = null; _ml = null; } }
       if (_ml) {
         try { touchedInvoices.forEach(function (inv) { _markInvMirrorDirty_(inv); _ml.push(inv); }); }
         finally { try { _mlLock.releaseLock(); } catch (eR) { /* 무시 */ } }
@@ -3768,7 +3948,7 @@ function cleanupDuplicateSplitInspections() {
 //   saveInspection()과 저장 로직은 동일하되, 시트를 한 번만 열고 인보이스
 //   위치도 한 번만 스캔해서, 건별로 따로 호출할 때보다 훨씬 빠름.
 function saveInspectionBulk_(dataList) {
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(20000);
   try {
     if (!Array.isArray(dataList) || !dataList.length) return { ok: false, error: 'empty list' };
@@ -3858,7 +4038,7 @@ function saveInspectionBulk_(dataList) {
 // ★ 2026-07-14 신규 — 오더 선점(claim) 기능. CacheService를 씀(3분 후 자동 만료라
 //   작업자가 앱을 닫고 안 돌아와도 그 오더가 영원히 잠기지 않음).
 function claimInspection_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(10000);
   try {
     const invoice = String(data.invoice || '').trim();
@@ -5525,7 +5705,7 @@ function setShippedStatus(data) {
       }
     }
 
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     mark('lock');
     let shippedAtOut = '';
@@ -5595,7 +5775,7 @@ function _bolText_(v) {
  *  - 고친 내용은 BolHistory 칸에 한 줄씩 남김. 실행 로그를 캡처해 주세요. */
 function repairBolDateCells() {
   const out = [];
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   if (!lock.tryLock(20000)) { Logger.log('잠금 대기 초과 — 잠시 뒤 다시 실행해 주세요'); return; }
   let fixed = 0, manual = 0;
   try {
@@ -5689,7 +5869,7 @@ function ensureBolExtraCols_(sh, needHist) {
   let c = _scanBolExtraCols_(headers);
   if (c.iCost && c.iBy && c.iAt && (!needHist || c.iHist)) return c;
   // 컬럼 추가는 락 안에서 "다시 확인 후" 한 번만 — 동시에 두 요청이 처음 저장하더라도 컬럼이 중복 생성되지 않게 함
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(15000);
   try {
     const lc = sh.getLastColumn();
@@ -5900,7 +6080,7 @@ function setBolNumber(data) {
       return { ok: true, unchanged: true, invoice: invoice, bol: existBol, cost: existCost, by: ex.iBy ? String(ctx.rowVals[ex.iBy - 1] || '') : '', at: ex.iAt ? _tsToIso_(ctx.rowVals[ex.iAt - 1]) : '', hist: existHist, timing: tm };
     }
 
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     mark('lock');
     const atOut = clearing ? '' : batchNow_();
@@ -5998,7 +6178,7 @@ function ensureSalesConfirmCol_(sh) {
     //   만드는 이 드문 순간에만 짧게 락을 걸고, 락을 얻은 직후 헤더를 다시 한 번
     //   확인(double-check)해서 그 사이 다른 요청이 이미 추가했으면 또 추가하지
     //   않도록 방어함.
-    const colLock = LockService.getDocumentLock();
+    const colLock = _docLock_();
     colLock.waitLock(15000);
     try {
       cols = _scanSalesConfirmCols_(sh); // 락 대기 중 다른 요청이 이미 추가했을 수 있으므로 재확인
@@ -6405,7 +6585,7 @@ function setSalesConfirm(data) {
     const maxC = Math.max.apply(null, colList);
     const contiguous = (maxC - minC + 1) === colList.length;
 
-    const lock = LockService.getDocumentLock();
+    const lock = _docLock_();
     lock.waitLock(15000);
     mark('lock');
     let confirmedAtRaw = '';
@@ -6575,7 +6755,7 @@ function buildPackStageMap_() {
  * ===================================================================== */
 function archiveOldJobs(daysOld) {
   daysOld = daysOld || 30; // 기본값: 검수완료 후 30일
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   // ★ 2026-11-03 — 새벽 2시엔 배치 보관(archiveOldBatchesDaily)이 문서 잠금을 수 분 쥐고 있어서, 예전엔 waitLock 예외로 그날 Jobs 보관이 통째로 빠졌음.
   //   이제 잠금을 못 잡으면 오류 대신 { busy:true } 로 돌려주고, 매일 밤 실행(archiveOldJobsDaily)이 10분 뒤 한 번 더 시도함.
   if (!lock.tryLock(30000)) { Logger.log('archiveOldJobs: 다른 작업이 문서를 잠그고 있음 — 나중에 다시'); return { ok: false, busy: true }; }
@@ -6837,7 +7017,7 @@ function removeArchiveJobsTrigger() {
 }
 
 function autoDeleteOldJobs() {
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(20000);
   try {
     const sh = SHEET_();
@@ -7593,7 +7773,7 @@ function jobArchiveCheck_(invoice) {
  * 사용: ...exec?op=restoreWronglyArchived&from=2026-08-08&to=2026-08-08
  * ------------------------------------------------------------------- */
 function restoreWronglyArchived(fromYmd, toYmd) {
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(30000);
   try {
     fromYmd = ymdOf_(fromYmd) || String(fromYmd || '').trim();
@@ -7834,7 +8014,7 @@ function _bulkShipYmd_(v, tz) {
 function bulkArchiveBefore_(cutoff, dryRun) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(cutoff))) { Logger.log('기준일 형식 오류: ' + cutoff); return { ok: false, error: 'bad cutoff' }; }
   const tag = ' [bulk<' + cutoff + ']';
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(30000);
   try {
     const sh = SHEET_();
@@ -7898,7 +8078,7 @@ function bulkArchiveBefore_(cutoff, dryRun) {
 
 function undoBulkArchive() {
   const tag = ' [bulk<' + BULK_ARCHIVE_BEFORE + ']';
-  const lock = LockService.getDocumentLock();
+  const lock = _docLock_();
   lock.waitLock(30000);
   try {
     const sh = SHEET_();
