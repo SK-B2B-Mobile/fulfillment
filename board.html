@@ -509,6 +509,8 @@ body > .topbar{flex:0 0 auto;}
 .sfx-greet{position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font:italic 700 22px Georgia,'Times New Roman',serif; letter-spacing:.02em; color:#ffe9b0; text-shadow:0 0 14px rgba(255,190,80,.55),0 1px 2px rgba(0,0,0,.6); white-space:nowrap; opacity:0; pointer-events:none;}
 </style>
 <script>
+/* ★ 2026-12-21 v15 — 스캔할 때 슬롯 막대가 잠깐 튀어 올랐다가 떨어지던 현상 수정(_applyFastScanDelta_ 만 바꿈, 짝: FirestoreSync v8z7).
+ *   스캔한 수량만큼 한 번에 올라가서 멈춤. 화면 모양·완료 판정·다른 기능은 v14 와 같음. 기준: v14. */
 /* ★ 2026-12-21 v14 — 이슈 등록 '실패' 표시 전에 서버 원본을 직접 확인(현장: 12-18 14:51 Royal Imex COSS03-T 4개 — 실제로는 저장됐는데
  *   응답이 늦어 실패로 보였고, '다시 시도'는 "필요수량 초과"로 또 실패). 바뀐 것은 이슈 '등록' 저장 흐름(_issRunAdd)뿐:
  *   ① 저장이 실패로 끝나면 바로 실패로 두지 않고 그 인보이스의 이슈 원본(getInvoiceIssues, 잠금 없는 읽기)을 직접 확인 →
@@ -962,18 +964,44 @@ let _scanFastCache = null;
 //   화면을 다시 그릴 때마다(스캔이 들어올 때마다 여러 번) 보정치가 계속 '또' 더해졌음 → 막대가 끝까지 찼다가,
 //   정본이 새로 도착하면(1분 안팎) 원래 값으로 돌아가는 현상(11-13 15:17 실측: 실제 120 인데 TV 147·144·141·138).
 //   이제 슬롯을 복사해서 그 복사본에만 더함 → 정본은 그대로, 몇 번을 다시 그려도 '정본 + 보정치 한 번'.
-function _applyFastScanDelta_(slots){
+// ★ 2026-12-21 v15 — 스캔 막대가 '튀어 올랐다가 떨어지는' 현상 수정(현장 12-21 13:19).
+//   [원인] 1분마다 서버가 정본(slotProgress_<배치>)을 새로 저장하고, 1~2초 뒤 보정치를 비움(v8z7 부터는 정본에 들어간 만큼 뺌).
+//     정본이 먼저 오고 보정치가 아직 그대로인 사이 → 같은 스캔이 두 번 더해져 막대가 튀어 오름.
+//   [수정] 서버(FirestoreSync v8z7)가 정본에 '이번 회차 번호(sfTick)'와 '뺄 값(sfD0, 슬롯별)'을, 보정치 문서에 '뺀 회차 번호(ticks.<배치>)'를 적음.
+//     · 두 번호가 같음(이미 뺐음)         → 정본 + 보정치
+//     · 정본이 더 새로움(아직 안 뺐음)     → 정본 + (보정치 − sfD0)        ← 두 번 세지 않음
+//     · 빼기가 먼저 옴(정본은 아직 옛것)   → 정본 + 보정치 + 뺀 값(sub)     ← 빠뜨리지 않음
+//     · 정본에 번호가 없음(옛 서버)        → 정본 + 보정치(v14 와 같음)
+//   상태를 기억하지 않는 계산이라 같은 값으로 몇 번을 다시 그려도 같고, 도착 순서와 상관없음.
+//   그대로인 것: 정본(서버 계산)은 건드리지 않음(복사본만), 완료(초록)는 서버만 판정, 필요수량을 넘겨 보이지 않음, 직접 조회(_fresh)는 보정치 안 씀.
+function _applyFastScanDelta_(slots, canon){
   if(!_scanFastCache || !slots || !slots.length) return slots;
-  const deltas = (_scanFastCache.slots && _scanFastCache.slots[String(currentBatchId || '')]) || {};
+  const bid = String(currentBatchId || '');
+  const deltas = (_scanFastCache.slots && _scanFastCache.slots[bid]) || {};
+  const tick = canon && canon.sfTick ? String(canon.sfTick) : '';
+  const d0 = (canon && canon.sfD0 && typeof canon.sfD0 === 'object') ? canon.sfD0 : null;
+  const ftick = String((_scanFastCache.ticks && _scanFastCache.ticks[bid]) || '');
+  const fsub = (_scanFastCache.sub && _scanFastCache.sub[bid] && typeof _scanFastCache.sub[bid] === 'object') ? _scanFastCache.sub[bid] : null;
+  const tnum = t => parseInt(String(t), 10) || 0; // 회차 번호 앞부분 = 시각(ms)
+  // mode: 0 = 정본 + 보정치, -1 = 정본에 이미 들어간 몫(sfD0)을 뺌, +1 = 먼저 빠진 몫(sub)을 다시 더함
+  let mode = 0;
+  if(tick && d0 && ftick !== tick){
+    if(!ftick || tnum(tick) > tnum(ftick)) mode = -1;
+    else if(fsub) mode = 1;
+  }
   return slots.map(s0 => {
-    const d = Number(deltas[String(s0.slotNum)]) || 0;
+    if(!s0) return s0;
+    const k = String(s0.slotNum);
+    let d = Number(deltas[k]) || 0;
+    if(mode === -1) d -= (Number(d0[k]) || 0);   // 정본에 이미 들어간 몫은 빼고
+    else if(mode === 1) d += (Number(fsub[k]) || 0); // 정본에 아직 안 들어간(먼저 빠진) 몫은 다시 더하고
     if(d <= 0) return s0;
     if(typeof s0.scanned !== 'number' || typeof s0.effectiveTotal !== 'number') return s0;
     const boosted = Math.min(s0.effectiveTotal, s0.scanned + d);
     if(boosted <= s0.scanned) return s0;
     const s = Object.assign({}, s0); // 복사본만 고침
     s.scanned = boosted;
-    if(s.status === 'waiting') s.status = 'active'; // done 승격은 절대 안 함(위 설명 참고)
+    if(s.status === 'waiting') s.status = 'active'; // done 승격은 절대 안 함
     return s;
   });
 }
@@ -3096,7 +3124,7 @@ async function pollOnce(){
       (res.totalCount > 0 ? (res.doneCount / res.totalCount * 100) : 0) + '%';
     // ★ 2026-09-28 신규 — res._fresh(Apps Script 직접 조회로 방금 받아온 정확한 값)면
     // mirror/board_scanFast 보정치를 또 더하지 않음(이미 최신 값이라 중복 가산 방지).
-    const slotsForRender = res._fresh ? res.slots : _applyFastScanDelta_(res.slots);
+    const slotsForRender = res._fresh ? res.slots : _applyFastScanDelta_(res.slots, res); // ★ v15 — 정본의 회차 번호·뺄 값 함께
     renderBoard(slotsForRender, true);
     // ★ 2026-09-30 신규 — ②번 자동전환 트리거(모든 슬롯 초록→핑크 전환 완료).
     //   manualBatchOverride(수동으로 지난 배치 고정 중)일 땐 절대 호출 안 함 —
