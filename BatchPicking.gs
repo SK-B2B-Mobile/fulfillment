@@ -1,5 +1,9 @@
 /******************************************************
  * BatchPicking.gs — 총량피킹 신규 모듈
+ * ★ 2026-12-21 v72(기준 v71) — 측정만(7-3, Code v63 과 짝). 문서 잠금을 얻는 곳(LockService 문서 잠금)을
+ *   (Code 에 _docLock_ 이 있으면) _docLock_() 으로 — 같은 잠금, 시간만 잼. Code 가 옛 버전이면 예전 그대로.
+ *   getStandaloneOrders 에 itemRows(그 인보이스의 BatchItems 줄 수) 추가 — batch v60 이 단독 오더 업로드가 '시간 초과'로 끝났을 때
+ *   실제로 끝까지 저장됐는지(줄 수·수량·등록 시각) 확인하는 데 씀. 기존 값은 그대로. 그 밖은 v71 과 100% 같음.
  * ★ 2026-12-18 v71(기준 v70) — 단독 오더 1차 검수 '완료' 중복 표시 방지(현장: 1차 완료된 오더를 검색으로 다시 열면 완료 버튼이 또 눌림, 12-18 16:30).
  *   [원인] 1차 완료(setPackingMoved stage=taken)를 같은 오더에 다시 보내면 1차 시각(L)을 지금 시각으로 덮어쓰고,
  *     2차 검증완료(M)까지 지워 '2차 검증 대기'로 되돌렸음(TV 보드의 '되돌리기'용 동작을 단독 1차 버튼도 같이 탔음).
@@ -1355,7 +1359,7 @@ function createBatch(data) {
   return _bsWAkeepVI_(['bi', 'bc'], function () { return createBatch_bsCore_(data); }); // ★ v59
 }
 function createBatch_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   let result;
   let batchDocForFirestore = null; // ★ 세션E 신규 — 락 밖에서 Firestore 이중쓰기하기 위해 스코프 확장
@@ -1507,7 +1511,7 @@ const BATCH_ARCHIVE_DAYS = 14;
 // ★ v30 — 끝나면(성공·실패·예외 모두) 배치 사본에 "바뀜" 표시(BatchSnap.gs). 원래 내용은 아래 addStandaloneOrder_bsCore_
 function addStandaloneOrder(data) { return _bsWAkeepVI_(['bi', 'bc'], function () { return addStandaloneOrder_bsCore_(data); }, [STANDALONE_BATCH_ID]); }
 function addStandaloneOrder_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   let result;
   let orderDocForFirestore = null; // ★ 세션C 신규 — 락 밖에서 Firestore 이중쓰기하기 위해 스코프 확장
@@ -1637,15 +1641,17 @@ function getStandaloneOrders() {
         const biLast = bi.getLastRow();
         biRows = biLast >= 2 ? bi.getRange(2, 1, biLast - 1, 5).getValues().filter(r => String(r[0]) === STANDALONE_BATCH_ID) : [];
       }
-      const skuSet = {};
+      const skuSet = {}, rowCnt = {};
       biRows.forEach(r => {
         if (String(r[0]) !== STANDALONE_BATCH_ID) return;
         const inv = String(r[1] || '').trim();
+        rowCnt[inv] = (rowCnt[inv] || 0) + 1; // ★ v72 — 품목 줄 수(화면이 '저장이 끝까지 됐는지' 확인용)
         const key = normBarcode_(r[4]); // 검수 화면(getPackScanState)과 똑같이 바코드로만 묶음(빈 바코드끼리도 한 줄)
         (skuSet[inv] = skuSet[inv] || {})[key] = 1;
       });
       orders.forEach(o => {
         o.lineCount = o.totalSku;
+        o.itemRows = rowCnt[String(o.invoice || '').trim()] || 0; // ★ v72
         const m = skuSet[String(o.invoice || '').trim()];
         if (m) o.totalSku = Object.keys(m).length;
       });
@@ -1660,7 +1666,7 @@ function getStandaloneOrders() {
 // ★ v30 — 끝나면(성공·실패·예외 모두) 배치 사본에 "바뀜" 표시(BatchSnap.gs). 원래 내용은 아래 removeStandaloneOrder_bsCore_
 function removeStandaloneOrder(data) { return _bsWAkeepVI_(['bi', 'bc'], function () { return removeStandaloneOrder_bsCore_(data); }, [STANDALONE_BATCH_ID]); }
 function removeStandaloneOrder_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   try {
     const invoice = String((data && data.invoice) || '').trim();
@@ -1704,7 +1710,7 @@ function removeStandaloneOrder_bsCore_(data) {
 // ★ v30 — 끝나면(성공·실패·예외 모두) 배치 사본에 "바뀜" 표시(BatchSnap.gs). 원래 내용은 아래 removeStandaloneOrdersBulk_bsCore_
 function removeStandaloneOrdersBulk(data) { return _bsWAkeepVI_(['bi', 'bc'], function () { return removeStandaloneOrdersBulk_bsCore_(data); }, [STANDALONE_BATCH_ID]); }
 function removeStandaloneOrdersBulk_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(20000);
   try {
     const invoices = Array.isArray(data && data.invoices)
@@ -1869,7 +1875,7 @@ function getBatch_core_(batchId, noCache, __gbMark) {
 // ★ v30 — 배치 사본 표시는 잠금이 풀린 뒤 한 번(원래 내용은 assignSlots_bsCore_)
 function assignSlots(data) { return _bsPW_(function () { return assignSlots_bsCore_(data); }); }
 function assignSlots_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   try {
     const batchId = data.batchId;
@@ -1954,7 +1960,7 @@ function _markInvMirrorDirty_(invoice) {
 }
 function _drainInvMirrorDirty_(maxN) {
   let take = [];
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   if (!lock.tryLock(3000)) return 0;
   try {
     const c = CacheService.getScriptCache();
@@ -2112,7 +2118,7 @@ function showPackingMovedTiming() {
   return t;
 }
 function setPackingMoved_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   // ★ 2026-08-18 신규 — 15초→25초로 상향. TV 현황판에서 여러 슬롯을 짧은 시간에
   //   연달아 눌러(배치 막바지에 32개가 한꺼번에 완료되는 경우 자주 발생) 이
   //   함수 호출이 몰리면, 하나의 문서 락을 놓고 줄을 서다가 뒤쪽 순번은 15초
@@ -2916,7 +2922,7 @@ function pingWorkerPresenceBatch(data) {
 function logPackScan_tmCore_(data) {
   // ★ 2026-10-29 v24 — 스위치(SCAN_STORE)가 fs 면 Firestore 방식(ScanStore.gs)으로 처리. 기본값 sheet 면 아래 기존 코드 그대로.
   if (typeof ssIsFs_ === 'function' && ssIsFs_(Number(data && data.round) || 2)) return ssLogPackScan_(data);
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // ★ v24 — 잠금을 기다리는 사이 Firestore 방식으로 바뀌었으면(전환 직후) 시트에 쓰지 않고 Firestore 방식으로 처리
   if (typeof ssIsFsFresh_ === 'function' && ssIsFsFresh_(Number(data && data.round) || 2)) { lock.releaseLock(); return ssLogPackScan_(data); }
@@ -3109,7 +3115,7 @@ function undoPackScan(data) {
   // ★ 2026-10-29 v24 — Firestore 문서에 있는 기록이면 거기서 취소. 못 찾으면(시트에만 있는 기록) 아래 기존 코드로.
   const _fsAtStart = (typeof ssIsFs_ === 'function' && ssAnyFs_());
   if (_fsAtStart) { const _fr = ssUndoPackScan_(data); if (_fr) return _fr; }
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // ★ v24 — 잠금을 기다리는 사이 Firestore 방식으로 바뀌었으면(전환 직후) 먼저 Firestore 문서에서 찾아봄
   if (!_fsAtStart && typeof ssAnyFsFresh_ === 'function' && ssAnyFsFresh_()) {
@@ -3168,7 +3174,7 @@ function undoPackScan(data) {
 //   찾아서 Box/Pallet 값만 덮어씀(수량·다른 값은 그대로).
 function updatePackScanBoxPallet(data) {
   if (typeof ssIsFs_ === 'function' && ssIsFs_(Number(data && data.round) || 2)) return ssUpdatePackScanBoxPallet_(data); // ★ 2026-10-29 v24 — Firestore 방식(스위치 fs 일 때만)
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // ★ v24 — 잠금을 기다리는 사이 Firestore 방식으로 바뀌었으면(전환 직후) 시트에 쓰지 않고 Firestore 방식으로 처리
   if (typeof ssIsFsFresh_ === 'function' && ssIsFsFresh_(Number(data && data.round) || 2)) { lock.releaseLock(); return ssUpdatePackScanBoxPallet_(data); }
@@ -3227,7 +3233,7 @@ function updatePackScanBoxPallet(data) {
 //   박스)로 나뉘어 보이게 됨.
 function splitScannedItemBox(data) {
   if (typeof ssIsFs_ === 'function' && ssIsFs_(Number(data && data.round) || 2)) return ssSplitScannedItemBox_(data); // ★ 2026-10-29 v24 — Firestore 방식(스위치 fs 일 때만)
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // ★ v24 — 잠금을 기다리는 사이 Firestore 방식으로 바뀌었으면(전환 직후) 시트에 쓰지 않고 Firestore 방식으로 처리
   if (typeof ssIsFsFresh_ === 'function' && ssIsFsFresh_(Number(data && data.round) || 2)) { lock.releaseLock(); return ssSplitScannedItemBox_(data); }
@@ -3312,7 +3318,7 @@ function splitScannedItemBox(data) {
 //         'pallet' — fromPallet의 모든 상품(여러 박스 포함)을 toPallet으로 이동
 function moveBoxOrPallet(data) {
   if (typeof ssIsFs_ === 'function' && ssIsFs_(Number(data && data.round) || 2)) return ssMoveBoxOrPallet_(data); // ★ 2026-10-29 v24 — Firestore 방식(스위치 fs 일 때만)
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // ★ v24 — 잠금을 기다리는 사이 Firestore 방식으로 바뀌었으면(전환 직후) 시트에 쓰지 않고 Firestore 방식으로 처리
   if (typeof ssIsFsFresh_ === 'function' && ssIsFsFresh_(Number(data && data.round) || 2)) { lock.releaseLock(); return ssMoveBoxOrPallet_(data); }
@@ -3363,7 +3369,7 @@ function moveBoxOrPallet(data) {
 //   (원래 작업자/SKU 유지, 수량 합계는 절대 안 변함 → 진행률·슬립 수량에 영향 없음).
 function reassignPackScanBoxes(data) {
   if (typeof ssIsFs_ === 'function' && ssIsFs_(Number(data && data.round) || 2)) return ssReassignPackScanBoxes_(data); // ★ 2026-10-29 v24 — Firestore 방식(스위치 fs 일 때만)
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // ★ v24 — 잠금을 기다리는 사이 Firestore 방식으로 바뀌었으면(전환 직후) 시트에 쓰지 않고 Firestore 방식으로 처리
   if (typeof ssIsFsFresh_ === 'function' && ssIsFsFresh_(Number(data && data.round) || 2)) { lock.releaseLock(); return ssReassignPackScanBoxes_(data); }
@@ -3475,7 +3481,7 @@ function reassignPackScanBoxes(data) {
 
 function forceCompletePackScan(data) {
   if (typeof ssIsFs_ === 'function' && ssIsFs_(Number(data && data.round) || 2)) return ssForceCompletePackScan_(data); // ★ 2026-10-29 v24 — Firestore 방식(스위치 fs 일 때만)
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   // ★ v24 — 잠금을 기다리는 사이 Firestore 방식으로 바뀌었으면(전환 직후) 시트에 쓰지 않고 Firestore 방식으로 처리
   if (typeof ssIsFsFresh_ === 'function' && ssIsFsFresh_(Number(data && data.round) || 2)) { lock.releaseLock(); return ssForceCompletePackScan_(data); }
@@ -3680,7 +3686,7 @@ function getPackScanState(batchId, invoice, round) {
 // ★ v30 — 배치 사본 표시는 잠금이 풀린 뒤 한 번(원래 내용은 clearSlot_bsCore_)
 function clearSlot(data) { return _bsPW_(function () { return clearSlot_bsCore_(data); }); }
 function clearSlot_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   try {
     const batchId = data.batchId, invoice = data.invoice;
@@ -3862,7 +3868,7 @@ function getOccupiedSlots() {
 // ★ v30 — 배치 사본 표시는 잠금이 풀린 뒤 한 번
 function autoClearStaleDoneSlots() { return _bsPW_(function () { return autoClearStaleDoneSlots_bsCore_(); }); }
 function autoClearStaleDoneSlots_bsCore_() {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   try {
     const today = fmtDate_(new Date(), batchTz_(), 'yyyy-MM-dd');
@@ -4355,7 +4361,7 @@ function _syncInspCore_(batchId, invoice, worker, force, round) {
 function logScan_tmCore_(data) {
   // ★ 2026-10-29 v26 — Step 03 이 Firestore 방식(스위치 03=fs)이면 문서 잠금·시트 쓰기 없이 ScanStore 로(같은 행·같은 후속 처리)
   if (typeof ss3OnFor_ === 'function' && ss3OnFor_(data && data.batchId)) return ss3LogScanFull_(data);
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // 잠금을 기다리는 사이 Firestore 로 전환됐으면(전환 함수가 이 잠금을 쥔 채 문서를 만듦) 시트에 쓰지 않음
   if (typeof ss3OnForFresh_ === 'function' && ss3OnForFresh_(data && data.batchId)) { lock.releaseLock(); return ss3LogScanFull_(data); }
@@ -4494,7 +4500,7 @@ function logScan_tmCore_(data) {
 // ★ v30 — 끝나면(성공·실패·예외 모두) 배치 사본에 "바뀜" 표시(BatchSnap.gs). 원래 내용은 아래 logIssue_bsCore_
 function logIssue(data) { return _bsWB_('il', data && data.batchId, function () { return logIssue_bsCore_(data); }); }
 function logIssue_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   // ★ v56b — 문서 잠금을 쥔 채 게이트를 오래 기다리면(동기화가 멈춘 경우) 그동안 다른 저장이 문서 잠금을 기다리다 실패할 수 있음 → 짧게만 기다리고 못 얻으면 바로 실패(화면이 다시 시도)
   let _slGate = null; // ★ v56(11-20) — ScanLog·PackScanLog 줄을 붙이거나 지우거나 옮기므로 시트 동기화 게이트도 쥠(ScanStore v9g — 동기화가 문서 잠금 대신 이 게이트만 쥠) — 상쇄줄을 시트(ScanLog)에 붙일 때만
@@ -4786,7 +4792,7 @@ function getInvoiceIssues(batchId, invoice) {
 // ★ v30 — 끝나면(성공·실패·예외 모두) 배치 사본에 "바뀜" 표시(BatchSnap.gs). 원래 내용은 아래 undoIssue_bsCore_
 function undoIssue(data) { return _bsWI_(data, function () { return undoIssue_bsCore_(data); }); } // ★ v30 — 사본 표시는 안쪽에서 그 배치로(rowVals[0]) 기록 → 끝에 한 번
 function undoIssue_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   let result;
   let syncArgs = null;
@@ -4947,7 +4953,7 @@ function diagnoseAndFixInvoiceInspection() {
 // ★ v30 — 끝나면(성공·실패·예외 모두) 배치 사본에 "바뀜" 표시(BatchSnap.gs). 원래 내용은 아래 editIssue_bsCore_
 function editIssue(data) { return _bsWI_(data, function () { return editIssue_bsCore_(data); }); } // ★ v30 — 사본 표시는 안쪽에서 그 배치로(rowVals[0]) 기록 → 끝에 한 번
 function editIssue_bsCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   let result;
   let syncArgs = null;
@@ -5045,7 +5051,7 @@ function undoScan(data) {
   // ★ 2026-10-29 v26 — Step 03 Firestore 방식: 문서에서 찾아 취소. 어느 문서에도 없으면(null) 아래 시트 방식(시트에만 있는 옛 기록)
   const _fs3AtStart = (typeof ss3IsFs_ === 'function' && ss3IsFs_());
   if (_fs3AtStart) { const r3 = ss3UndoScan_(data || {}); if (r3) return r3; }
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   if (!_fs3AtStart && typeof ss3IsFsFresh_ === 'function' && ss3IsFsFresh_()) {
     lock.releaseLock();
@@ -5113,7 +5119,7 @@ function _publishBatchDeletedMirror_(batchId) {
   _firestoreBatchWrite_(writes);
 }
 function _deleteBatchIfEmptyCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   const _slGate = (typeof ssSheetWriteGate_ === 'function' ? ssSheetWriteGate_(1500) : { ok: true, release: function () {} }); // ★ v56(11-20) — ScanLog·PackScanLog 줄을 붙이거나 지우거나 옮기므로 시트 동기화 게이트도 쥠(ScanStore v9g — 동기화가 문서 잠금 대신 이 게이트만 쥠)
   if (!_slGate.ok) { lock.releaseLock(); return { ok: false, error: 'server_busy', detail: 'scanlog_sync_busy' }; }
@@ -5196,7 +5202,7 @@ function _deleteBatchIfEmptyCore_(data) {
 }
 
 function completeBatch(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   let result;
   let batchDocForFirestore = null; // ★ 세션E 신규 — 락 밖에서 Firestore 이중쓰기하기 위해 스코프 확장
@@ -5254,7 +5260,7 @@ function logPickTiming(data) {
   return r;
 }
 function logPickTimingCore_(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   try {
     if (!data.batchId || !data.worker) return { ok: false, error: 'batchId, worker required' };
@@ -7238,7 +7244,7 @@ function _clearRangeChunked_(sh, startRow, numRows, numCols, label) {
 function archiveOldBatches(daysOld) { return _bsWA_(null, function () { return archiveOldBatches_bsCore_(daysOld); }); }
 function archiveOldBatches_bsCore_(daysOld) {
   daysOld = daysOld || BATCH_ARCHIVE_DAYS; // ★ 2026-10-05 — 60일 → 14일(상단 BATCH_ARCHIVE_DAYS). (2026-09-28: 90일→60일) 완료+검증까지 다 끝난 지 60일 지난 배치만 대상.
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(20000);
   const _slGate = (typeof ssSheetWriteGate_ === 'function' ? ssSheetWriteGate_(15000) : { ok: true, release: function () {} }); // ★ v56(11-20) — ScanLog·PackScanLog 줄을 붙이거나 지우거나 옮기므로 시트 동기화 게이트도 쥠(ScanStore v9g — 동기화가 문서 잠금 대신 이 게이트만 쥠)
   if (!_slGate.ok) { lock.releaseLock(); return { ok: false, error: '시트 동기화가 진행 중 — 다음 회차에 다시(아무것도 안 바뀜)' }; }
@@ -7467,7 +7473,7 @@ function archiveOldBatches_bsCore_(daysOld) {
 // ★ v30 — 끝나면(성공·실패·예외 모두) 배치 사본에 "바뀜" 표시(BatchSnap.gs). 원래 내용은 아래 restoreStandaloneFromArchive_bsCore_
 function restoreStandaloneFromArchive() { return _bsWA_(null, function () { return restoreStandaloneFromArchive_bsCore_(); }, [STANDALONE_BATCH_ID]); }
 function restoreStandaloneFromArchive_bsCore_() {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(20000);
   const _slGate = (typeof ssSheetWriteGate_ === 'function' ? ssSheetWriteGate_(10000) : { ok: true, release: function () {} }); // ★ v56(11-20) — ScanLog·PackScanLog 줄을 붙이거나 지우거나 옮기므로 시트 동기화 게이트도 쥠(ScanStore v9g — 동기화가 문서 잠금 대신 이 게이트만 쥠)
   if (!_slGate.ok) { lock.releaseLock(); return { ok: false, error: '시트 동기화가 진행 중 — 1분 뒤 다시 실행해 주세요(아무것도 안 바뀜)' }; }
@@ -7661,7 +7667,7 @@ function fixStandaloneDuplicateItems() {
   return _bsWA_(['bi'], function () { return fixStandaloneDuplicateItems_core_(); }, [STANDALONE_BATCH_ID]);
 }
 function fixStandaloneDuplicateItems_core_() {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(30000);
   const fixed = [];
   let found = [];
@@ -7905,7 +7911,7 @@ function compactPackScanLog_(budgetMs) {
   const touchedBatches = {};
   while (true) {
     if (Date.now() - t0 > budgetMs) { res.note = '시간 예산 소진 — 이어서 처리 예정'; break; }
-    const lock = LockService.getDocumentLock();
+    const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
     if (!lock.tryLock(20000)) { res.note = '잠금 대기 초과 — 이어서 처리 예정'; break; }
     const _slGate = (typeof ssSheetWriteGate_ === 'function' ? ssSheetWriteGate_(3000) : { ok: true, release: function () {} }); // ★ v56(11-20) — ScanLog·PackScanLog 줄을 붙이거나 지우거나 옮기므로 시트 동기화 게이트도 쥠(ScanStore v9g — 동기화가 문서 잠금 대신 이 게이트만 쥠)
     if (!_slGate.ok) { try { lock.releaseLock(); } catch (eR) { /* 무시 */ } res.note = '시트 동기화 진행 중 — 이어서 처리 예정'; break; }
@@ -8148,7 +8154,7 @@ function getBatchWorkers() {
 }
 
 function setBatchWorkers(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   try {
     const workers = data.workers || [];
@@ -8332,7 +8338,7 @@ function saveDimensions(data) {
   //   그 오더의 Jobs 행 전용 칸에 저장(아래 savePuTkPalletDims_). Dimensions 시트에 넣으면 서버가 "디멘션 있음 = 패킹 이동 완료"로
   //   자동 판정해 PU & TK 진행 단계가 저절로 바뀌는 부작용이 있기 때문. 기존 TK/UPS 저장은 아래 그대로.
   if (data && data.puTkPallets === true) return savePuTkPalletDims_(data);
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   try {
     const invoice = String((data && data.invoice) || '').trim();
@@ -8401,7 +8407,7 @@ function _scanPuTkPalletDimsCol_(headers) {
 function _ensurePuTkPalletDimsCol_(sh) {
   let col = _scanPuTkPalletDimsCol_(_hdrRow_(sh, sh.getLastColumn()));
   if (col) return col;
-  const colLock = LockService.getDocumentLock();
+  const colLock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   colLock.waitLock(15000);
   try {
     const lastCol = sh.getLastColumn();
@@ -8480,7 +8486,7 @@ function savePuTkPalletDims_(data) {
     if (!cols.iQty || !cols.iAt || !cols.iBy) return { ok: false, error: 'PuTkBoxQty column unavailable (server setup) — please contact the administrator' };
     if (pallets.length && (!cols.iPal || !iDims)) return { ok: false, error: 'Pallet dimensions are not available yet (the sheet could not add the column) — nothing was saved. Please contact the administrator.' };
 
-    const lock = LockService.getDocumentLock();
+    const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
     lock.waitLock(15000);
     let atRaw = '';
     try {
@@ -8530,7 +8536,7 @@ function savePuTkPalletDims_(data) {
  * 설치돼 있으면 별도 재설정 없이 이 새 규칙이 그대로 적용됨).
  * ------------------------------------------------------------------- */
 function autoDeleteOldDimensions() {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(15000);
   try {
     const sh = dimensionsSheet_();
@@ -9473,7 +9479,7 @@ function findDimCandidates_(me, snapshot, dimsMap, links) {
  * 대표를 바꾸고 싶으면 setDimPrimary()를 쓰면 됨.
  * ------------------------------------------------------------------- */
 function linkDimensions(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   let result;
   let mirrorArgs = null; // ★ 세션D 신규 — 락 밖에서 Firestore 처리하기 위해 스코프 확장
@@ -9585,7 +9591,7 @@ function linkDimensions(data) {
  * (= 디멘션 미입력 상태로 돌아감).
  * ------------------------------------------------------------------- */
 function unlinkDimensions(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   let result;
   let mirrorArgs = null; // ★ 세션D 신규 — 락 밖에서 Firestore 처리하기 위해 스코프 확장
@@ -9653,7 +9659,7 @@ function unlinkDimensions(data) {
  * DimLinks를 새 대표 기준으로 다시 씀. 그룹 구성원은 그대로 유지됨.
  * ------------------------------------------------------------------- */
 function setDimPrimary(data) {
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   lock.waitLock(10000);
   let result;
   let mirrorArgs = null; // ★ 세션D 신규 — 락 밖에서 Firestore 처리하기 위해 스코프 확장
@@ -10459,7 +10465,7 @@ function logSlipPrintLocked_(data) {
   const type = (data.type === 'standalone') ? 'Standalone' : 'Total';
   const batchId = String(data.batchId || '');
   const worker = String(data.worker || '').replace(/^[=+\-@]/, "'$&").slice(0, 60);
-  const lock = LockService.getDocumentLock();
+  const lock = (typeof _docLock_ === 'function' ? _docLock_() : LockService.getDocumentLock());
   try { lock.waitLock(8000); } catch (e) { return { ok: false, error: 'busy' }; }
   try {
     const sh = ensureBatchSheet_('SlipPrintLog', ['Invoice', 'Type', 'BatchId', 'LastPrintedAt', 'PrintedBy', 'PrintCount']);
