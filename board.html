@@ -993,19 +993,38 @@ function _applyFastScanDelta_(slots, canon){
     if(!ftick || tnum(tick) > tnum(ftick)) mode = -1;
     else if(fsub) mode = 1;
   }
-  return slots.map(s0 => {
-    if(!s0) return s0;
-    const k = String(s0.slotNum);
+  // ★ 2026-12-22 v17 — SKU 숫자도 PCS 와 같은 순간에(현장 12-22: PCS 가 먼저 오르고 SKU 는 최대 1분 뒤에 오름).
+  //   batch.html v61 이 스캔 한 번(= 그 인보이스의 그 SKU 줄을 다 채움)마다 같은 쓰기 안에서 'k<슬롯>' 칸에 +1.
+  //   서버(FirestoreSync v8z7, 변경 없음)는 이 칸도 슬롯 칸과 똑같이 읽고·빼고·sfD0/sub 에 적으므로, 아래 계산도 같은 규칙(mode)을 그대로 씀.
+  //   안전: 전체 SKU 수를 넘겨 보이지 않음, 완료(초록) 판정은 그대로 서버만, 정본이 오면 정본 값으로.
+  const adj = (k) => {
     let d = Number(deltas[k]) || 0;
     if(mode === -1) d -= (Number(d0[k]) || 0);   // 정본에 이미 들어간 몫은 빼고
     else if(mode === 1) d += (Number(fsub[k]) || 0); // 정본에 아직 안 들어간(먼저 빠진) 몫은 다시 더하고
-    if(d <= 0) return s0;
-    if(typeof s0.scanned !== 'number' || typeof s0.effectiveTotal !== 'number') return s0;
-    const boosted = Math.min(s0.effectiveTotal, s0.scanned + d);
-    if(boosted <= s0.scanned) return s0;
-    const s = Object.assign({}, s0); // 복사본만 고침
-    s.scanned = boosted;
-    if(s.status === 'waiting') s.status = 'active'; // done 승격은 절대 안 함
+    return d;
+  };
+  return slots.map(s0 => {
+    if(!s0) return s0;
+    const k = String(s0.slotNum);
+    const d = adj(k);
+    const dk = adj('k' + k);
+    let s = s0;
+    if(d > 0 && typeof s0.scanned === 'number' && typeof s0.effectiveTotal === 'number'){
+      const boosted = Math.min(s0.effectiveTotal, s0.scanned + d);
+      if(boosted > s0.scanned){
+        s = Object.assign({}, s0); // 복사본만 고침
+        s.scanned = boosted;
+        if(s.status === 'waiting') s.status = 'active'; // done 승격은 절대 안 함
+      }
+    }
+    if(dk > 0 && typeof s0.doneSku === 'number' && typeof s0.totalSku === 'number'){
+      const bs = Math.min(s0.totalSku, s0.doneSku + Math.floor(dk));
+      if(bs > s0.doneSku){
+        if(s === s0) s = Object.assign({}, s0);
+        s.doneSku = bs;
+        if(s.status === 'waiting') s.status = 'active';
+      }
+    }
     return s;
   });
 }
