@@ -5,6 +5,11 @@
  * - 헤더 이름 가변(대소문자/공백/특수문자)에도 안전
  * - Amount 저장 수정 (2026-02-19)
  * - 출고 예정 대시보드 (getShipSchedule) 추가 (2026-05-28)
+ * - ★ 2026-12-22 v64(기준 v63): 피킹 Start/End 기록 보호(현장 12-22 IN00505833 — Start 가 튕겨 다시 누르면서 처음 시각이 덮어써짐).
+ *     upsertJob 에서만: ① 이미 Start 된 오더에 Start 를 또 누르면 처음 Start 시각·피커 유지 ② 이미 Complete 된 오더에 Complete 를 또 누르면 처음 End 시각 유지
+ *     ③ 상태가 뒤로 가는 저장(started→claimed/ready, completed→started 등)은 상태만 무시(Release: claimed→ready + 피커 비우기는 예전대로 허용)
+ *     ④ 응답에 저장 후 그 줄의 상태·피커·시각(job)을 함께 돌려줌(화면이 서버 값으로 바로 맞춤). Edit(시각 직접 수정)은 예전과 같이 시각을 바꿈.
+ *     끄기: 스크립트 속성 JOB_GUARD_OFF=1 (예전과 100% 같음). 그 밖은 v63 과 같음.
  * - ★ 2026-12-21 v63(기준 v62): 측정만(7-3) — 저장마다 '문서 잠금을 기다린 시간'과 '잠금을 쥐고 있던 시간'을 요청 종류별·시간대별로 셈.
  *     잠금을 얻는 곳(LockService 문서 잠금)을 _docLock_() 로 바꿈 — 똑같이 잠그고 풀되 시간만 잼(응답·시트·잠금 순서 그대로).
  *     1분 트리거(ScanStore·FirestoreSync 등)가 잠금을 쥔 시간도 함수 이름별로 셈. 버전 올림(캐시 비움) 횟수도 함께.
@@ -1239,6 +1244,8 @@ function doPost_core_(e) {
     Logger.log('Full payload: ' + JSON.stringify(payload));
     Logger.log('====================');
 
+    // ★ v64 — 화면이 직접 보낸 상태(아래 자동 보정 전) — Start/Complete 버튼인지 Edit(시각 수정)인지 구분용. 시트에는 안 씀.
+    try { payload.__cs = String(payload.status == null ? '' : payload.status).trim().toLowerCase(); } catch (eCs) { /* 무시 */ }
     // ★ Start/End 값에 따라 Status 보정
     if (payload.endTime || payload.endAtISO) {
       payload.status = 'completed';
@@ -2178,6 +2185,45 @@ function toHHmm_(v) {
 }
 
 /* ========= API: upsert (merge + store HH:mm text) ===== */
+/* ★ 2026-12-22 v64 — 피킹 진행 기록 보호. 잠금 안에서 읽은 그 줄(rowVals) 기준으로, 들어온 저장(job)에서 '기록을 망가뜨리는 값'만 지움.
+ *   ① 상태가 뒤로 가는 저장: 상태 무시(화면이 직접 보낸 상태였으면 피커도 무시). 예외 = Release(claimed→ready + 피커 '__CLEAR__').
+ *   ② Start 버튼(화면이 'started' 를 보냄)인데 이미 시작/완료 + Start 시각 있음: Start 시각·ISO·피커 유지.
+ *   ③ Complete 버튼(화면이 'completed' 를 보냄)인데 이미 완료 + End 시각 있음: End 시각·ISO 유지.
+ *   Edit(시각 직접 수정 — 화면이 상태를 안 보냄)은 시각을 예전처럼 바꿈(②③ 해당 없음). 모르는 상태 값이면 아무것도 안 함.
+ *   반환: 지운 것이 있으면 {status, startTime, endTime}(서버에 남은 값), 없으면 null. 끄기: JOB_GUARD_OFF=1 */
+function _jobGuard_(job, rowVals, hdr) {
+  try {
+    if (PropertiesService.getScriptProperties().getProperty('JOB_GUARD_OFF') === '1') return null;
+    const norm = normalizeHeaderName_;
+    const RK = { '': 0, 'ready': 0, 'claimed': 1, 'started': 2, 'completed': 3 };
+    const cell = function (name) {
+      const c = hdr[norm(name)]; if (!c) return '';
+      const v = rowVals[c - 1];
+      if (v instanceof Date) return ('0' + v.getHours()).slice(-2) + ':' + ('0' + v.getMinutes()).slice(-2); // 시트가 시각 서식이면 HH:mm 로
+      return String(v == null ? '' : v).trim();
+    };
+    const curS = cell('Status').toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(RK, curS)) return null;
+    const curR = RK[curS];
+    const cs = String(job.__cs || '').toLowerCase();
+    const incS = String(job.status == null ? '' : job.status).trim().toLowerCase();
+    let hit = false;
+    if (incS && Object.prototype.hasOwnProperty.call(RK, incS) && RK[incS] < curR) {
+      const isRelease = curR === 1 && RK[incS] === 0 && String(job.picker == null ? '' : job.picker).trim() === '__CLEAR__';
+      if (!isRelease) { delete job.status; if (cs) delete job.picker; hit = true; }
+    }
+    if (cs === 'started' && curR >= 2 && cell('Start Time')) {
+      ['startTime', 'startAtISO', 'picker'].forEach(function (k) { if (k in job) { delete job[k]; hit = true; } });
+    }
+    if (cs === 'completed' && curR === 3 && cell('End Time')) {
+      ['endTime', 'endAtISO'].forEach(function (k) { if (k in job) { delete job[k]; hit = true; } });
+    }
+    if (!hit) return null;
+    try { Logger.log('[jobGuard] ' + job.invoice + ' 현재=' + curS + ' 요청=' + incS + '(' + cs + ') → 기록 유지'); } catch (eL) { /* 무시 */ }
+    return { status: curS, startTime: cell('Start Time'), endTime: cell('End Time') };
+  } catch (e) { return null; }
+}
+
 function upsertJob_mergeText_(job) {
   if (!job || !job.invoice) return { ok: false, error: 'invoice required' };
 
@@ -2262,6 +2308,7 @@ function upsertJob_mergeText_(job) {
     }
 
     _ujtMark_('find'); _ujtNote_('줄', viaIndex ? 'idx' : (isNewRow ? (idxTrustNew >= 2 ? 'new+' : 'new') : 'scan')); // ★ v55 — new+ = 열 전체 읽기 생략
+    const _kept = (!isNewRow) ? _jobGuard_(job, rowVals, hdr) : null; // ★ v64 — Start/End 기록 보호(잠금 안에서 방금 읽은 줄 기준)
     const setByName = (name, val) => {
       const c = hdr[norm(name)];
       if (!c) return;
@@ -2384,7 +2431,18 @@ function upsertJob_mergeText_(job) {
       } catch (eKeep) { /* 무시 */ }
     }
     _ujtMark_('bump');
-    return { ok: true, row: rowIdx };
+    const _out = { ok: true, row: rowIdx };
+    try { // ★ v64 — 저장 후 그 줄의 진행 칸(글자일 때만)
+      const _j = {};
+      [['status', 'Status'], ['picker', 'Picker'], ['startTime', 'Start Time'], ['endTime', 'End Time'], ['startAtISO', 'StartAtISO'], ['endAtISO', 'EndAtISO']].forEach(function (p) {
+        const c = hdr[norm(p[1])]; if (!c) return;
+        const v = rowVals[c - 1];
+        if (typeof v === 'string') _j[p[0]] = v.trim(); else if (v === '' || v == null) _j[p[0]] = '';
+      });
+      _out.job = _j;
+      if (_kept) _out.kept = _kept;
+    } catch (eOut) { /* 무시 */ }
+    return _out;
 
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
