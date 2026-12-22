@@ -509,6 +509,10 @@ body > .topbar{flex:0 0 auto;}
 .sfx-greet{position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font:italic 700 22px Georgia,'Times New Roman',serif; letter-spacing:.02em; color:#ffe9b0; text-shadow:0 0 14px rgba(255,190,80,.55),0 1px 2px rgba(0,0,0,.6); white-space:nowrap; opacity:0; pointer-events:none;}
 </style>
 <script>
+/* ★ 2026-12-21 v16 — 이슈 등록이 11~16초 걸리던 것을 줄임(측정: 대기 0초·잠금 안 3초·나머지는 등록 뒤 무거운 후처리).
+ *   logIssue 에 defer:true 를 보내 서버는 IssueLog·상쇄 기록·캐시만 하고 바로 응답 → 작업자는 '저장됨'을 바로 봄.
+ *   후처리(검수 상태 동기화·판매 상세 사본·Firestore 이슈 문서)는 응답 직후 issueAfterSync 로 이어서 요청(batch.html 과 같은 방식, 서버 변경 없음).
+ *   그 밖(수정·취소·막대·화면)은 v15 와 같음. 기준: v15. */
 /* ★ 2026-12-21 v15 — 스캔할 때 슬롯 막대가 잠깐 튀어 올랐다가 떨어지던 현상 수정(_applyFastScanDelta_ 만 바꿈, 짝: FirestoreSync v8z7).
  *   스캔한 수량만큼 한 번에 올라가서 멈춤. 화면 모양·완료 판정·다른 기능은 v14 와 같음. 기준: v14. */
 /* ★ 2026-12-21 v14 — 이슈 등록 '실패' 표시 전에 서버 원본을 직접 확인(현장: 12-18 14:51 Royal Imex COSS03-T 4개 — 실제로는 저장됐는데
@@ -2039,6 +2043,14 @@ async function _issSend(op, data, p){
     await _issSleep(delays[t] + Math.floor(Math.random() * 1000));
   }
 }
+// ★ v16 — logIssue(defer) 후처리. 실패하면 5초 뒤 한 번 더(그래도 실패하면 다음 스캔·검수 때 서버가 다시 계산해 바로잡힘)
+function _issAfterSync(a){
+  const body = { batchId: a.batchId, invoice: a.invoice, issueId: a.issueId, worker: (a.payload && a.payload.worker) || '' };
+  const once = () => gasCall('issueAfterSync', body).then(r => (r && r.ok) ? r : Promise.reject(r));
+  // 20초 제한에 걸린 경우는 서버가 아직 처리 중일 수 있어 다시 보내지 않음(같은 무거운 일을 겹쳐 돌리지 않게)
+  once().catch(r => (r && /20초|abort/i.test(String(r.error || ''))) ? Promise.reject(r) : _issSleep(5000).then(once))
+    .then(() => { _iisAfterSave(a.batchId, a.invoice); }).catch(() => {});
+}
 let _issPollTimer = null;
 function _issPollSoon(){
   clearTimeout(_issPollTimer);
@@ -2109,7 +2121,7 @@ async function _issRunAdd(a){
     if(!_issPend.adds.includes(a)) return;
     if(m0) res = { ok: true, issueId: m0, duplicate: true, verified: true };
   }
-  if(!res) res = await _issSend('logIssue', a.payload, a);
+  if(!res) res = await _issSend('logIssue', Object.assign({}, a.payload, { defer: true }), a); // ★ v16 — 서버는 기록만 하고 바로 응답(무거운 후처리는 아래 issueAfterSync)
   if(!_issPend.adds.includes(a)) return; // 그 사이 닫기(지우기)됨
   if(!res.ok && a.tries > 1){
     // ★ 리뷰 반영 — 재시도 중 "필요수량 초과" 등은 첫 시도가 실제로 저장돼서일 수 있음 → 보드 최신값으로 먼저 확인
@@ -2128,6 +2140,9 @@ async function _issRunAdd(a){
   }
   if(res.ok){
     a.st = 'saved'; a.issueId = res.issueId ? String(res.issueId) : ''; a.doneAt = Date.now();
+    // ★ v16 — 서버가 미룬 후처리(검수 상태·이슈 노트, 판매 상세 사본, Firestore 이슈 문서)를 작업자를 기다리게 하지 않고 바로 이어서 요청.
+    //   batch.html 이 10-21 부터 쓰는 방식과 같음. 응답을 놓쳐 원본 확인으로 저장을 확인한 경우(verified)도 한 번 보냄(여러 번 와도 결과 같음).
+    if(a.issueId && (res.deferred || res.verified || a.tries > 1)) _issAfterSync(a); // 재시도 끝에 '중복'(첫 시도가 저장됐는데 응답만 놓침)도 — 그 첫 시도의 후처리가 빠졌을 수 있음
     // 첫 시도에서 "중복"이면 2분 안에 같은 이슈가 이미 있었던 것(원래 안내 유지). 재시도 후 중복은 우리 첫 시도가 저장된 것 — 정상.
     if(res.duplicate && a.tries <= 1 && !res.verified) showIssueToast('이미 등록된 이슈입니다 (중복 방지됨)', 'warn');
     else showIssueToast('✓ 이슈가 저장되었습니다', 'ok');
