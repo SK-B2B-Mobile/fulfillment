@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v60-1221">
+<meta name="sk-build" content="v61-1222">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -654,6 +654,7 @@ main{padding:24px; max-width:1400px; margin:0 auto; width:100%;}
 .pv-line-name{font-size:14px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
 .pv-line-meta{font-family:var(--mono); font-size:11px; color:var(--text-dim); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
 /* ★ 2026-12-21 v60 — 단독 오더 등록(01-S): 시간 초과로 끝나면 같은 요청을 다시 보내지 않고 서버 원본에서 끝까지 저장됐는지 확인 → 됐으면 성공(짝: BatchPicking v72 itemRows). 그 밖은 v59 와 같음. */
+/* ★ 2026-12-22 v61 — TV(board v17)의 SKU 숫자가 PCS 와 같은 순간에 오르도록, 스캔 보정치 쓰기에 SKU +1(k<슬롯>)을 같은 쓰기로 함께 보냄. 서버 변경 없음. 그 밖은 v60 과 같음. */
 /* ★ 2026-12-18 v59 — 단독 1차 검수(Step 04): 이미 1차(또는 2차까지) 끝난 오더는 완료 버튼을 누를 수 없게 하고 완료 상태·시각을 버튼에 글자로 표시(짝: BatchPicking v71 — 서버도 같은 요청을 막음). */
 /* ★ 2026-12-17 v58 — 스캔 디바이스(좁은 화면)에서 Pack Verify 상품 줄 둘째 줄(SKU · Barcode · Box ✎)이 한 줄 고정+말줄임이라
    맨 끝의 박스 번호 수정 버튼(Box 2 ✎)이 '…' 뒤로 잘려 안 보이던 문제(v57 에서 화면이 옆으로 넓어지지 않게 막으면서 드러남).
@@ -2819,14 +2820,19 @@ document.addEventListener('DOMContentLoaded', function(){
     // 실제로 발견됨 — batch.html의 정확한 값과 board.html이 크게 달랐음).
     // 고침: slots를 배치ID로 한 번 더 감싸서(slots.<batchId>.<슬롯번호>)
     // 다른 배치의 증분이 물리적으로 같은 필드에 절대 섞이지 않게 함.
-    window._pushFastScan = function(batchId, slot, qty){
+    // ★ 2026-12-22 v61 — skuDone=true 면 같은 쓰기 안에서 'k<슬롯>' 칸에 +1(이 스캔으로 SKU 한 줄이 다 채워짐).
+    //   TV(board v17)가 PCS 와 SKU 를 같은 순간에 올림. 한 번의 쓰기라 둘이 따로 도착하지 않음.
+    //   서버(FirestoreSync v8z7)는 이 칸도 슬롯 칸과 똑같이 1분마다 정본에 들어간 만큼 빼 줌(서버 변경 없음). 예전 TV(v16)는 이 칸을 읽지 않음.
+    window._pushFastScan = function(batchId, slot, qty, skuDone){
       if(!(_dwAuth && _dwAuth.currentUser)) return; // ★ v49(5-A) — 로그인 전엔 규칙이 막음 → 보내지 않음(1분 안전망이 따라잡음)
       if(!batchId || slot === null || slot === undefined || !qty) return;
       try{
         const bid = String(batchId);
+        const _m = { [String(slot)]: increment(Number(qty) || 0) };
+        if(skuDone) _m['k' + String(slot)] = increment(1);
         setDoc(doc(db, 'mirror', 'board_scanFast'), {
           batchId: bid, // 참고용(마지막 writer) — 실제 격리는 아래 slots.<bid> 중첩 구조가 담당
-          slots: { [bid]: { [String(slot)]: increment(Number(qty) || 0) } },
+          slots: { [bid]: _m },
           updatedAt: serverTimestamp()
         }, { merge: true }).catch(e => console.warn('[fastScan] 전송 실패(무시 — 1분 뒤 정본 값이 어차피 따라잡음):', e));
       }catch(e){ console.warn('[fastScan] 예외(무시):', e); }
@@ -8457,6 +8463,7 @@ function renderAllTargets(sku, pending, code){
   const el = document.getElementById('scanResult');
   clearTimeout(window.__srCollapseTimer); window.__scanToken = (window.__scanToken || 0) + 1; el.classList.remove('sr-collapsed'); // ★ 11-05 — 새 결과는 항상 펼친 상태로
 
+  const _skuSeen = new Set(); // ★ v61 — 같은 인보이스+바코드+SKU 줄이 큐에 2번 있어도 TV 의 SKU 는 1번만 +1(서버도 1줄로 셈)
   const results = pending.map(q => {
     const qty = q.need - q.done;
     // ★ v56 — 이 화면이 알던 진행 수(저장 순간 원본과 비교). 단, 같은 인보이스가 이 상품 줄에 2번 이상 있거나(같은 인보이스 파일 2개 유지)
@@ -8472,7 +8479,8 @@ function renderAllTargets(sku, pending, code){
     // 최대 1분까지 안 기다리고 바로 올라가도록, Apps Script/Sheets를 거치지 않는
     // 별도 채널(Firestore 직접 증분)로 흘려보냄. 실패해도 위 logScan(진짜 저장)에는
     // 영향 없음 — window._pushFastScan은 fire-and-forget이며 없을 수도 있음(연결 전).
-    if (window._pushFastScan) window._pushFastScan(state.batchId, q.slot, qty);
+    const _skuFirst = qty > 0 && !_skuSeen.has(_ek); _skuSeen.add(_ek);
+    if (window._pushFastScan) window._pushFastScan(state.batchId, q.slot, qty, _skuFirst);
     // ★ 2026-09-25 신규(Phase 2 재설계) — 같은 배치를 동시에 스캔 중인 "다른"
     // 작업자 화면에, 이 스캔이 pollScanAndPickers(최대 25초+지터)를 기다리지
     // 않고 몇 초 안에 보이도록 별도 채널로 흘려보냄. 위 _pushFastScan(Board TV용)과
