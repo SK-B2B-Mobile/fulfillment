@@ -123,7 +123,7 @@
 </script>
 <meta charset="UTF-8">
 <!-- ★ 2026-11-12 v36 — 이 화면의 버전 표시(새 버전 자동 반영이 이 값을 비교함). batch.html 을 고칠 때마다 반드시 바꿀 것. -->
-<meta name="sk-build" content="v62-1222">
+<meta name="sk-build" content="v63-1223">
 <!-- ★ 2026-08-04 수정 — 요청: 스캔 태블릿에서 화면을 손가락으로 확대해서 보고 싶은데
      user-scalable=no + maximum-scale=1.0 때문에 핀치줌이 원천 차단돼 있었음.
      제한을 풀어서 두 손가락으로 자유롭게 확대/축소(원래 크기로 복귀)할 수 있게 함. -->
@@ -654,6 +654,7 @@ main{padding:24px; max-width:1400px; margin:0 auto; width:100%;}
 .pv-line-name{font-size:14px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
 .pv-line-meta{font-family:var(--mono); font-size:11px; color:var(--text-dim); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
 /* ★ 2026-12-21 v60 — 단독 오더 등록(01-S): 시간 초과로 끝나면 같은 요청을 다시 보내지 않고 서버 원본에서 끝까지 저장됐는지 확인 → 됐으면 성공(짝: BatchPicking v72 itemRows). 그 밖은 v59 와 같음. */
+/* ★ 2026-12-23 v63 — 01-S·04·05(단독)·05(총량) 속도: ① 탭을 누르면 받아 둔 오더 목록을 바로 그림(서버 목록은 이어서 받아 다시 그림) ② 오더를 처음 열 때 Firestore 표시 문서로 즉시 그림(서버 조회는 동시에 — 오면 그 값으로 맞춤). 그 밖은 v62 와 같음. */
 /* ★ 2026-12-22 v62 — ① 이슈 등록 재시도가 '중복(이미 저장됨)'으로 끝나도 뒷처리(issueAfterSync)를 보냄 ② 바코드 수동 입력에서 소문자 SKU·X 코드도 인식(대문자로 맞춤). 그 밖은 v61 과 같음. */
 /* ★ 2026-12-22 v61 — TV(board v17)의 SKU 숫자가 PCS 와 같은 순간에 오르도록, 스캔 보정치 쓰기에 SKU +1(k<슬롯>)을 같은 쓰기로 함께 보냄. 서버 변경 없음. 그 밖은 v60 과 같음. */
 /* ★ 2026-12-18 v59 — 단독 1차 검수(Step 04): 이미 1차(또는 2차까지) 끝난 오더는 완료 버튼을 누를 수 없게 하고 완료 상태·시각을 버튼에 글자로 표시(짝: BatchPicking v71 — 서버도 같은 요청을 막음). */
@@ -3531,7 +3532,7 @@ async function _gasCallWithRetryCore_(op, data, maxAttempts){
 //   - 다른 기기가 같은 인보이스를 스캔하면 구독이 즉시 받아서 지금 열린 화면(P / 04 / 단독 P)을 다시 그림
 //   - 오래된 값(rev 가 작음)은 절대 적용하지 않음(2026-09-23 "미러가 최신 화면을 덮어쓰는" 사고 방지)
 // ═══════════════════════════════════════════════════════════
-const _pk = { fsRound: {}, fsSeenAt: {}, slots: {}, cache: {}, minRev: {}, failed: {}, meta: null };
+const _pk = { fsRound: {}, fsSeenAt: {}, slots: {}, cache: {}, minRev: {}, failed: {}, meta: null, gen: 0 }; // gen — ★ v63: 캐시를 비울 때마다 +1(늦게 온 서버 값이 그 뒤 바뀐 내용을 덮지 않게)
 const _PK_ISSUE_OPS_ = { logIssue:1, undoIssue:1, editIssue:1, addStandaloneOrder:1, removeStandaloneOrder:1, removeStandaloneOrdersBulk:1 };
 let _pkMetaStarted = false;
 function pkStartMeta_(){
@@ -3564,7 +3565,7 @@ function pkDropRound_(round){
   Object.keys(_pk.cache).forEach(k => { if(k.endsWith('__r' + round)) delete _pk.cache[k]; });
 }
 function pkOnLive_(key, msg){
-  if(msg && msg.gone){ delete _pk.cache[key]; return; } // 문서가 지워짐(다시 만들어질 예정) — 다음 조회는 서버로
+  if(msg && msg.gone){ delete _pk.cache[key]; _pk.gen++; return; } // 문서가 지워짐(다시 만들어질 예정) — 다음 조회는 서버로
   const c = _pk.cache[key];
   if(c && c.rev >= msg.rev) return; // 같거나 오래된 값 — 무시
   if(!msg.state || !msg.state.ok) return;
@@ -3592,7 +3593,7 @@ window._onPackStateSubError = function(key){
 };
 // 서버 응답 기록 — 모든 패킹 관련 op 응답이 여기를 지남(gasCallWithRetry / pkFetchState_)
 function pkNote_(op, data, res){
-  if(res && res.ok && _PK_ISSUE_OPS_[op]){ _pk.cache = {}; return; } // 이슈·주문이 바뀜 — 다음 조회는 반드시 서버에서(새 필요수량 반영)
+  if(res && res.ok && _PK_ISSUE_OPS_[op]){ _pk.cache = {}; _pk.gen++; return; } // 이슈·주문이 바뀜 — 다음 조회는 반드시 서버에서(새 필요수량 반영)
   if(!res || !res.ok || !_PK_OPS_[op]) return;
   const round = Number(data && data.round) || 2;
   if(res.store === 'fs' && res.stateDoc){
@@ -3625,14 +3626,56 @@ async function pkFetchState_(slot, batchId, invoice, round){
   }
   const params = { batchId: batchId, invoice: invoice };
   if(round !== 2 || batchId === STANDALONE_BATCH_ID) params.round = round;
-  const res = await gasQueryWithRetry('getPackScanState', params);
-  pkNote_('getPackScanState', { round: round }, res);
-  if(res && res.ok && res.store === 'fs' && res.stateDoc){
-    const c = _pk.cache[res.stateDoc];
-    if(!c || (Number(res.rev) || 0) >= c.rev) _pk.cache[res.stateDoc] = { rev: Number(res.rev) || 0, state: res };
-    pkSubscribe_(slot, res.stateDoc, round);
+  const srvP = gasQueryWithRetry('getPackScanState', params).then(res => {
+    pkNote_('getPackScanState', { round: round }, res);
+    if(res && res.ok && res.store === 'fs' && res.stateDoc){
+      const c = _pk.cache[res.stateDoc];
+      if(!c || (Number(res.rev) || 0) >= c.rev) _pk.cache[res.stateDoc] = { rev: Number(res.rev) || 0, state: res };
+      pkSubscribe_(slot, res.stateDoc, round);
+    }
+    return res;
+  });
+  /* ★ 2026-12-23 v63 — 오더를 처음 열 때 즉시 표시(현장 12-23 "04·05 를 누르면 한참 걸림" — 서버 조회 3~6초).
+   *   서버가 Firestore 방식(storeMeta r04/P = 'fs')이면, 서버가 이미 써 둔 표시 문서(packState/<키>, 0.05초 안팎)를 구독해 먼저 그림.
+   *   12-23 실측: 문서 내용과 서버 조회 결과가 12건 모두 같음. 서버 조회는 동시에 보내고, 오면 그 값으로 다시 그림(다른 기기에서 이슈가 바뀐 경우 등 바로잡음).
+   *   문서가 없거나·방식이 'fs' 가 아니거나·구독이 실패하면 예전과 똑같이 서버 응답을 기다림. */
+  try{
+    pkStartMeta_();
+    const metaFs = !!(_pk.meta && (round === 1 ? _pk.meta.r04 : _pk.meta.P) === 'fs');
+    if(metaFs && window._subscribePackState && !_pk.failed[key] && !(sub && sub.key === key)){
+      delete _pk.cache[key]; // ★ 리뷰 — 예전에 열었다 닫은 오더의 남은 값은 쓰지 않음(지금 구독으로 새로 받은 값만)
+      const gen0 = _pk.gen;
+      pkSubscribe_(slot, key, round);
+      let srvDone = false; srvP.then(() => { srvDone = true; }, () => { srvDone = true; });
+      const need = _pk.minRev[key] || 0;
+      for(let i = 0; i < 30 && !srvDone; i++){ // 최대 3초 — 그 안에 서버가 먼저 오면 서버 값
+        const c = _pk.cache[key];
+        if(c && c.state && c.state.ok && c.rev >= need){
+          srvP.then(res => _pkApplySrv_(key, res, gen0)).catch(() => {});
+          return c.state;
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+    }
+  }catch(eFast){ console.warn('[packState] 빠른 표시 건너뜀', eFast); }
+  return await srvP;
+}
+// ★ v63 — 빠른 표시 뒤에 도착한 서버 조회 결과로 지금 열린 화면을 맞춤(더 오래된 값이면 무시)
+function _pkApplySrv_(key, res, gen0){
+  if(!res || !res.ok) return;
+  if(gen0 !== _pk.gen) return; // 그 사이 이슈 변경 등으로 캐시를 비움 — 이 응답은 그 전 내용일 수 있음(다음 조회가 맞춤)
+  const rv = Number(res.rev) || 0;
+  if(res.store === 'fs'){
+    const c = _pk.cache[key];
+    if(c && rv < c.rev) return; // 구독으로 이미 더 최신 값이 들어옴
+    if(rv < (_pk.minRev[key] || 0)) return; // 이 기기가 그 뒤 저장한 결과보다 오래됨
   }
-  return res;
+  const on = pkSlotOf_(key);
+  if(on.psv && _psvState && _psvStateInv === _psvInvoice && res.rev != null && _psvState.rev != null && rv < Number(_psvState.rev)) return; // refreshPsvState 와 같은 보호
+  if(res.store === 'fs') _pk.cache[key] = { rev: rv, state: res };
+  try{ if(on.pv && typeof renderPvBody === 'function'){ _pvState = Object.assign({}, res, { __inv: _pvInvoice }); renderPvBody(); } }catch(e){ console.warn('[packState] pv render', e); }
+  try{ if(on.ss && typeof renderSsBody === 'function'){ _ssState = res; _ssStateInv = _ssInvoice; renderSsBody(); } }catch(e){ console.warn('[packState] ss render', e); }
+  try{ if(on.psv && typeof renderPsvBody === 'function'){ _psvState = res; _psvStateInv = _psvInvoice; renderPsvBody(); } }catch(e){ console.warn('[packState] psv render', e); }
 }
 
 // ★ 2026-08-07 수정(현장 장애) — 조회 요청에 시간 제한이 없어서, 창고 와이파이가
@@ -7073,8 +7116,9 @@ function gotoView(vid){
   // ★ 2026-08-31 신규 — 단독 오더 관련 탭들. 총량 쪽 state/워커선택과 완전히
   //   분리된 별도 함수·엘리먼트를 씀 — 절대 서로 안 섞임.
   if(vid==='v-standalone-upload') renderStandaloneOrdersPanel();
-  if(vid==='v-standalone-scan'){ populateSsWorkerSelect(); populateSsInvoiceSelect(); }
-  if(vid==='v-pack-standalone'){ populatePsvWorkerSelect(); populatePsvInvoiceSelect(); }
+  if(vid==='v-standalone-scan'){ populateSsWorkerSelect(); populateSsInvoiceSelect({ fast: true }); } // ★ v63 — 받아 둔 목록 먼저
+  if(vid==='v-pack-standalone'){ populatePsvWorkerSelect(); populatePsvInvoiceSelect({ fast: true }); }
+  if(vid==='v-pack-choose' && !_soListReady_) fetchStandaloneOrders().catch(() => {}); // ★ v63 — 05 선택 화면에서 미리 받아 둠
   if(vid==='v-workers') { loadBatchWorkersFromServer(); pollActiveWorkersGlobal(); } // ★ 2026-07-16 / 2026-09-01: 명단 + 실시간 근무상태 최신으로
   // ★ 탭을 옮길 때마다 최신 스캔 현황을 즉시 한 번 더 당겨옴 (5초 폴링 사이 텀 줄이기)
   // ★ v54(5-B1b, 리뷰 M1) — 스캔 화면에 들어올 때 직접 확인한 진행률이 25초보다 오래됐으면(다른 화면에서 사본으로만 보던 경우),
@@ -9891,12 +9935,37 @@ let _pvAudioCtx = null;
 // ═══════════════════════════════════════════════════════════
 const STANDALONE_BATCH_ID = 'STANDALONE_ORDERS';
 let _standaloneOrders = []; // getStandaloneOrders() 캐시(01-S/04/단독PackVerify 셋이 공유)
+/* ★ 2026-12-23 v63 — 01-S·04·05(단독) 탭을 누르면 목록을 바로 보여 줌(현장 12-23 — 서버 목록 조회 2.5~4.3초를 매번 기다렸음).
+ *   마지막으로 받은 목록(이 기기 메모리, 새로고침 뒤엔 30분 안의 저장본)을 먼저 그리고, 서버에서 새 목록을 받으면 바로 다시 그림.
+ *   목록 화면을 보고 있는 동안은 60초마다 뒤에서 새로 받아 둠(다음에 누를 때 더 최신). 저장·확정 뒤의 목록 갱신은 예전처럼 서버 값을 기다림. */
+var _soListReady_ = false; // var — 탭 전환 함수가 이 줄보다 위에 있어도 안전하게
+const _SO_LS_KEY_ = 'sk_so_list_v1';
+try{
+  const _c = JSON.parse(localStorage.getItem(_SO_LS_KEY_) || 'null');
+  if(_c && Array.isArray(_c.orders) && (Date.now() - (Number(_c.at) || 0)) < 30 * 60000){ _standaloneOrders = _c.orders; _soListReady_ = true; }
+}catch(eLs){}
 
+let _soFetchSeq_ = 0, _soFetchApplied_ = 0;
 async function fetchStandaloneOrders(){
+  const mySeq = ++_soFetchSeq_, sentAt = Date.now(); // ★ v63(리뷰) — 뒤에서 받는 조회가 늘어서, 늦게 온 옛 목록이 새 목록을 덮지 않게 순서 확인
   const res = await gasQueryWithRetry('getStandaloneOrders', {});
-  if(res.ok){ _standaloneOrders = res.orders || []; window.__soFetchOkAt = Date.now(); } // ★ v22 — 성공한 조회 시각(확정 표시를 언제 서버 값으로 넘길지 판단)
+  if(res.ok && mySeq < _soFetchApplied_) return _standaloneOrders; // 더 나중에 보낸 조회가 이미 반영됨
+  if(res.ok){
+    _soFetchApplied_ = mySeq;
+    _standaloneOrders = res.orders || []; window.__soFetchOkAt = sentAt; // ★ v22 — 성공한 조회 시각(확정 표시를 언제 서버 값으로 넘길지 판단) · v63: 받은 시각 대신 '보낸' 시각(그 전 상태의 목록일 수 있으므로)
+    _soListReady_ = true;
+    try{ localStorage.setItem(_SO_LS_KEY_, JSON.stringify({ at: Date.now(), orders: _standaloneOrders })); }catch(eLs){}
+  }
   return _standaloneOrders;
 }
+// ★ v63 — 단독 목록 화면을 보고 있는 동안 60초마다 뒤에서 목록을 새로 받아 둠(그리지는 않음 — 탭을 누를 때 바로 최신에 가깝게)
+setInterval(() => {
+  try{
+    if(document.visibilityState !== 'visible' || (typeof gasNetPaused_ === 'function' && gasNetPaused_())) return;
+    const v = document.querySelector('.view.active'); const id = v ? v.id : '';
+    if(id === 'v-standalone-upload' || id === 'v-standalone-scan' || id === 'v-pack-choose' || id === 'v-pack-standalone') fetchStandaloneOrders().catch(() => {});
+  }catch(e){}
+}, 60000);
 
 
 // ★ 2026-12-21 v60 — 단독 오더 등록: '실패' 표시 전에 서버 원본에서 실제로 저장됐는지 확인(12-18 IN00505069 — 실제로는 16:13 저장됐는데
@@ -10224,7 +10293,7 @@ function soOnSearch(v){ _soSearch = v; _soPage = 1; renderStandaloneOrdersBody_(
 async function renderStandaloneOrdersPanel(){
   const panel = document.getElementById('standaloneOrdersPanel');
   if(!panel) return;
-  if(_standaloneOrdersFetchedOnce){
+  if(_standaloneOrdersFetchedOnce || _soListReady_){ // ★ v63 — 새로고침 뒤에도 30분 안의 저장본이 있으면 바로
     renderStandaloneOrdersList_(); // 캐시된 내용 먼저 즉시 표시(깜빡임 없음)
   } else {
     panel.innerHTML = '<div class="empty-log">불러오는 중...</div>'; // 진짜 처음일 때만 로딩 표시
@@ -10476,13 +10545,17 @@ function renderTriggerOptList(selId, rows, placeholderText){
   });
 }
 
-async function populateSsInvoiceSelect(){
+async function populateSsInvoiceSelect(opt){
   const sel = document.getElementById('ssInvoiceSelect');
   const panel = document.getElementById('ssScanPanel');
   const empty = document.getElementById('ssEmptyState');
   const picker = document.querySelector('#v-standalone-scan .pv-invoice-picker');
   if(!sel) return;
-  await fetchStandaloneOrders();
+  if(opt && opt.cacheOnly){ /* ★ v63 — 받아 둔 목록으로만 그림 */ }
+  else {
+    if(opt && opt.fast && _soListReady_) await populateSsInvoiceSelect({ cacheOnly: true }); // 먼저 즉시 그리고
+    await fetchStandaloneOrders();
+  }
   // ★ v59 — 열어 둔 오더가 그 사이 다른 기기에서 완료됐으면 버튼도 바로 잠금(목록을 새로 받은 김에)
   try { if(_ssInvoice && _ssStateInv === _ssInvoice && _ssState) _ssApplyDoneBtn_(!_ssState.complete || (typeof _icBusy_ === 'function' && _icBusy_('ss', _ssInvoice))); } catch(eDn){}
   // 1차 검수 대상 = 아직 패킹존 이동(파랑) 표시 안 된 것들
@@ -12083,13 +12156,17 @@ document.getElementById('psvWorkerSelect').addEventListener('change', function()
   pingWorkerPresenceNow(); // ★ 2026-09-01 신규 — 바꾸자마자 즉시 알려서 Workers 탭이 빨리 반영되게 함
 });
 
-async function populatePsvInvoiceSelect(){
+async function populatePsvInvoiceSelect(opt){
   const sel = document.getElementById('psvInvoiceSelect');
   const panel = document.getElementById('psvScanPanel');
   const empty = document.getElementById('psvEmptyState');
   const picker = document.querySelector('#v-pack-standalone .pv-invoice-picker');
   if(!sel) return;
-  await fetchStandaloneOrders();
+  if(opt && opt.cacheOnly){ /* ★ v63 — 받아 둔 목록으로만 그림 */ }
+  else {
+    if(opt && opt.fast && _soListReady_) await populatePsvInvoiceSelect({ cacheOnly: true }); // 먼저 즉시 그리고
+    await fetchStandaloneOrders();
+  }
   const candidates = _standaloneOrders.filter(o => o.takenOut); // 파랑(패킹존 이동)된 것만 2차 검증 대상
   if(candidates.length === 0){
     if(picker) picker.style.display = 'none';
