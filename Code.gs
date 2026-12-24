@@ -5,6 +5,9 @@
  * - 헤더 이름 가변(대소문자/공백/특수문자)에도 안전
  * - Amount 저장 수정 (2026-02-19)
  * - 출고 예정 대시보드 (getShipSchedule) 추가 (2026-05-28)
+ * - ★ 2026-12-23 v65(기준 v64): 읽기 보안 0단계 — '측정만'. 웹 요청(doGet·doPost)마다 로그인 토큰이 있었는지(없음·유효·무효)를
+ *     요청 종류별로 셈. 화면 동작·응답은 전혀 바뀌지 않음(토큰 없는 요청도 예전처럼 처리). 트리거·편집기 실행은 세지 않음.
+ *     보기: 편집기에서 showReadAuth() 실행. 지우기: resetReadAuth(). 끄기: 스크립트 속성 READ_AUTH=off. 그 밖은 v64 와 같음.
  * - ★ 2026-12-22 v64(기준 v63): 피킹 Start/End 기록 보호(현장 12-22 IN00505833 — Start 가 튕겨 다시 누르면서 처음 시각이 덮어써짐).
  *     upsertJob 에서만: ① 이미 Start 된 오더에 Start 를 또 누르면 처음 Start 시각·피커 유지 ② 이미 Complete 된 오더에 Complete 를 또 누르면 처음 End 시각 유지
  *     ③ 상태가 뒤로 가는 저장(started→claimed/ready, completed→started 등)은 상태만 무시(Release: claimed→ready + 피커 비우기는 예전대로 허용)
@@ -755,6 +758,7 @@ function doGet(e) {
     const _ms = Date.now() - t0;
     _noteSlowReq_('GET', op + (_ms >= 5000 ? _slowReqTag_(_out) : ''), _ms);
     _reqCount_('GET', op); // ★ v61 — 요청 수 집계(대략)
+    _authNote_('GET', op, e); // ★ v65 — 읽기 보안 0단계(측정만)
     try { const _r = __RQ__; __RQ__ = null; _rqtNote_(_r, _ms); } catch (eRq) { /* ★ v63 측정 */ }
     if (op === 'getUnfulfilledSkuAlerts' || op === 'getSlotProgress') _reqCountBatch_(op, ((e && e.parameter) || {}).batchId); // ★ v62 — 진단: TV 직접 조회가 어느 배치를 묻는지
   }
@@ -792,6 +796,97 @@ function showDirectCallerBatches() {
 /* ★ 2026-12-11 v61 — 요청 수 집계(5-B 효과 측정용). 응답이 나간 뒤 finally 에서 캐시에 +1 만 함(실패해도 무시, 요청 결과에 영향 없음).
  *   동시에 들어온 요청끼리 덮어쓸 수 있어 '대략값'(조금 적게 셀 수 있음). 시간이 바뀌면 지난 1시간 합계를 스크립트 속성 'reqHist' 에 한 줄로 남김(최근 72줄). */
 function _reqHourKey_(d) { return Utilities.formatDate(d || new Date(), Session.getScriptTimeZone() || 'America/Los_Angeles', 'yyyy-MM-dd HH'); }
+/* ===================== ★ 2026-12-23 v65 — 읽기 보안 0단계: 로그인 토큰 측정(기록만) =====================
+ * 요청마다 토큰 상태를 셈: none(토큰 없음) · ok(유효한 로그인 세션) · bad(토큰은 있는데 세션이 없음·만료).
+ * 시간별로 캐시에 모으고, 시간이 바뀌면 지난 시간 것을 스크립트 속성(readAuthAgg)에 누적. 응답 내용·처리는 건드리지 않음.
+ * 실패해도 요청에는 영향 없음(모두 try). 끄기: READ_AUTH=off */
+function _authMode_() {
+  try {
+    const c = CacheService.getScriptCache();
+    let m = c.get('readAuthMode');
+    if (m == null) { m = String(PropertiesService.getScriptProperties().getProperty('READ_AUTH') || 'log'); c.put('readAuthMode', m, 60); }
+    return m;
+  } catch (e) { return 'log'; }
+}
+function _authTok_(kind, e) {
+  try {
+    const p = (e && e.parameter) || {};
+    if (p.token) return String(p.token);
+    const pick = function (str) { if (!str) return ''; const m = String(str).match(/"token"\s*:\s*"([^"]{1,300})"/); return m ? m[1] : ''; };
+    let t = pick(p.data);
+    if (!t && kind === 'POST' && e && e.postData && e.postData.contents && /^\s*\{/.test(String(e.postData.contents).slice(0, 20))) t = pick(e.postData.contents); // JSON 본문만(폼 본문은 위 data 로 이미 봄)
+    return t;
+  } catch (eT) { return ''; }
+}
+function _authNote_(kind, op, e) {
+  try {
+    if (_authMode_() === 'off') return;
+    let o2 = String(op || '');
+    if (!o2 && kind === 'POST' && e && e.postData && e.postData.contents) { const m = String(e.postData.contents).match(/"op"\s*:\s*"([A-Za-z0-9_]{1,60})"/); if (m) o2 = m[1]; }
+    const tok = _authTok_(kind, e);
+    const st = !tok ? 0 : (validateSession_(tok) ? 1 : 2); // 0 none · 1 ok · 2 bad
+    const c = CacheService.getScriptCache();
+    const h = _reqHourKey_();
+    const k = 'rqa_' + h;
+    let o = {}; try { o = JSON.parse(c.get(k) || '{}') || {}; } catch (eP) { o = {}; }
+    let key = kind + ':' + (String(o2 || '?').replace(/[^A-Za-z0-9_]/g, '').slice(0, 60) || '?');
+    if (!o[key] && Object.keys(o).length >= 300) key = kind + ':(기타)'; // 이상한 요청이 많아도 캐시 한 칸(100KB)을 넘지 않게
+    const v = o[key] || [0, 0, 0]; v[st]++; o[key] = v;
+    c.put(k, JSON.stringify(o), 21600);
+    const lastH = c.get('rqa_last');
+    if (lastH !== h) { if (!lastH || _authArchiveHour_(c, lastH)) c.put('rqa_last', h, 21600); }
+  } catch (eA) { /* 측정 실패는 무시 */ }
+}
+function _authArchiveHour_(c, h) {
+  try {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(0)) return false; // 기다리지 않음 — 다음 요청이 다시 시도
+    try {
+      const pr = PropertiesService.getScriptProperties();
+      const hrs = String(pr.getProperty('readAuthHrs') || '').split(',').filter(Boolean);
+      if (hrs.indexOf(h) >= 0) return true; // 이미 더함
+      let agg = {}; try { agg = JSON.parse(pr.getProperty('readAuthAgg') || '{}') || {}; } catch (eA) { agg = {}; }
+      let o = {}; try { o = JSON.parse(c.get('rqa_' + h) || '{}') || {}; } catch (eP) { o = {}; }
+      Object.keys(o).forEach(function (k) { const a = agg[k] || [0, 0, 0]; for (let i = 0; i < 3; i++) a[i] += Number(o[k][i]) || 0; agg[k] = a; });
+      hrs.push(h);
+      let js = JSON.stringify(agg);
+      if (js.length > 8500) { // 속성 한 칸 9KB 한도 — 횟수가 적은 종류부터 덜어냄(처음 보는 이상한 요청이 많을 때만)
+        const ks = Object.keys(agg).sort(function (a, b) { return (agg[a][0] + agg[a][1] + agg[a][2]) - (agg[b][0] + agg[b][1] + agg[b][2]); });
+        while (js.length > 8500 && ks.length) { delete agg[ks.shift()]; js = JSON.stringify(agg); }
+      }
+      pr.setProperties({ readAuthAgg: js, readAuthHrs: hrs.slice(-200).join(',') });
+      return true;
+    } finally { lock.releaseLock(); }
+  } catch (e) { return false; }
+}
+/** 편집기에서 실행 — 요청 종류별 토큰 상태. '없음'이 있는 줄 = 아직 로그인 없이 부르는 화면이 있다는 뜻(3단계 전에 고칠 곳). */
+function showReadAuth() {
+  const c = CacheService.getScriptCache();
+  const pr = PropertiesService.getScriptProperties();
+  let agg = {}; try { agg = JSON.parse(pr.getProperty('readAuthAgg') || '{}') || {}; } catch (eA) { agg = {}; }
+  const hrs = String(pr.getProperty('readAuthHrs') || '').split(',').filter(Boolean);
+  const all = JSON.parse(JSON.stringify(agg));
+  const lastH = c.get('rqa_last');
+  const nowH = _reqHourKey_();
+  (lastH && lastH !== nowH ? [lastH, nowH] : [nowH]).forEach(function (h) { // 아직 누적되지 않은 시간(현재 시간 등)도 더해 보여 줌(같은 시간은 한 번만)
+    if (!h || hrs.indexOf(h) >= 0) return;
+    let o = {}; try { o = JSON.parse(c.get('rqa_' + h) || '{}') || {}; } catch (eP) { o = {}; }
+    Object.keys(o).forEach(function (k) { const a = all[k] || [0, 0, 0]; for (let i = 0; i < 3; i++) a[i] += Number(o[k][i]) || 0; all[k] = a; });
+  });
+  const rows = Object.keys(all).map(function (k) { return [k].concat(all[k]); }).sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); });
+  const lines = ['=== 읽기 보안 0단계 — 로그인 토큰 측정 (Code v65) ===', '기간: ' + (hrs[0] || '(지금 시간부터)') + ' ~ 지금 · 누적된 시간 ' + hrs.length + '개 · 모드 READ_AUTH=' + _authMode_(),
+    '읽는 법: 없음=토큰 없이 부름(잠그면 막힐 요청) · 유효=로그인 세션 있음 · 무효=토큰은 있는데 세션 만료·없음', '요청 종류 | 없음 | 유효 | 무효'];
+  rows.forEach(function (r) { lines.push(r[0] + ' | ' + r[1] + ' | ' + r[2] + ' | ' + r[3]); });
+  Logger.log(lines.join('\n'));
+  return lines.length;
+}
+/** 편집기에서 실행 — 측정 기록을 모두 지움(다시 처음부터 셀 때) */
+function resetReadAuth() {
+  const pr = PropertiesService.getScriptProperties();
+  pr.deleteProperty('readAuthAgg'); pr.deleteProperty('readAuthHrs');
+  try { CacheService.getScriptCache().remove('rqa_last'); } catch (e) {}
+  Logger.log('읽기 보안 측정 기록을 지웠습니다.');
+}
 function _reqCount_(kind, op) {
   try {
     const c = CacheService.getScriptCache();
@@ -1210,6 +1305,7 @@ function doPost(e) {
     const _ms = Date.now() - t0;
     _noteSlowReq_('POST', op0 + (_ms >= 5000 ? _slowReqTag_(_out) : ''), _ms); // ★ v47 — 실패 표시
     _reqCount_('POST', op0); // ★ v61 — 요청 수 집계(대략)
+    _authNote_('POST', op0, e); // ★ v65 — 읽기 보안 0단계(측정만)
     try { const _r = __RQ__; __RQ__ = null; _rqtNote_(_r, _ms); } catch (eRq) { /* ★ v63 측정 */ }
   }
 }
