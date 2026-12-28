@@ -5,6 +5,7 @@
  * - 헤더 이름 가변(대소문자/공백/특수문자)에도 안전
  * - Amount 저장 수정 (2026-02-19)
  * - 출고 예정 대시보드 (getShipSchedule) 추가 (2026-05-28)
+ * - ★ 2026-12-28 v66(기준 v65): 읽기 보안 1단계 — 측정이 화면이 새로 붙이는 로그인 토큰 '_at'(주소 뒤 값)도 읽음. 그 밖은 v65 와 같음(아직 막지 않음).
  * - ★ 2026-12-23 v65(기준 v64): 읽기 보안 0단계 — '측정만'. 웹 요청(doGet·doPost)마다 로그인 토큰이 있었는지(없음·유효·무효)를
  *     요청 종류별로 셈. 화면 동작·응답은 전혀 바뀌지 않음(토큰 없는 요청도 예전처럼 처리). 트리거·편집기 실행은 세지 않음.
  *     보기: 편집기에서 showReadAuth() 실행. 지우기: resetReadAuth(). 끄기: 스크립트 속성 READ_AUTH=off. 그 밖은 v64 와 같음.
@@ -811,6 +812,7 @@ function _authMode_() {
 function _authTok_(kind, e) {
   try {
     const p = (e && e.parameter) || {};
+    if (p._at) return String(p._at); // ★ v66 — 1단계: batch·sales·Records 가 모든 요청 주소 뒤에 붙이는 로그인 토큰(처리 함수들은 이 값을 읽지 않음)
     if (p.token) return String(p.token);
     const pick = function (str) { if (!str) return ''; const m = String(str).match(/"token"\s*:\s*"([^"]{1,300})"/); return m ? m[1] : ''; };
     let t = pick(p.data);
@@ -874,7 +876,7 @@ function showReadAuth() {
     Object.keys(o).forEach(function (k) { const a = all[k] || [0, 0, 0]; for (let i = 0; i < 3; i++) a[i] += Number(o[k][i]) || 0; all[k] = a; });
   });
   const rows = Object.keys(all).map(function (k) { return [k].concat(all[k]); }).sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); });
-  const lines = ['=== 읽기 보안 0단계 — 로그인 토큰 측정 (Code v65) ===', '기간: ' + (hrs[0] || '(지금 시간부터)') + ' ~ 지금 · 누적된 시간 ' + hrs.length + '개 · 모드 READ_AUTH=' + _authMode_(),
+  const lines = ['=== 읽기 보안 0단계 — 로그인 토큰 측정 (Code v66) ===', '기간: ' + (hrs[0] || '(지금 시간부터)') + ' ~ 지금 · 누적된 시간 ' + hrs.length + '개 · 모드 READ_AUTH=' + _authMode_(),
     '읽는 법: 없음=토큰 없이 부름(잠그면 막힐 요청) · 유효=로그인 세션 있음 · 무효=토큰은 있는데 세션 만료·없음', '요청 종류 | 없음 | 유효 | 무효'];
   rows.forEach(function (r) { lines.push(r[0] + ' | ' + r[1] + ' | ' + r[2] + ' | ' + r[3]); });
   Logger.log(lines.join('\n'));
