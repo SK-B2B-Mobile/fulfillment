@@ -2,6 +2,46 @@
 <html lang="en">
 <head>
 <script>
+/* ★ 2026-12-28 읽기 보안 1단계 — 이 화면이 서버(Apps Script)로 보내는 요청에 '이미 로그인한 증명(토큰)'을 자동으로 붙임(_at).
+ *   측정만: 서버는 아직 아무것도 막지 않음(showReadAuth 의 '유효'가 늘어나는지로 확인). 화면 모양·동작·저장 내용 변화 없음.
+ *   대상: 우리 배포 주소(…/macros/s/AKfycbykK9…/exec)로 가는 fetch·JSONP 만. 다른 주소(Firebase·파서·CDN)는 손대지 않음.
+ *   로그인 전·로그아웃 뒤(토큰 없음)에는 붙이지 않음 = 예전과 같음. 이 스크립트는 gasGuard 보다 먼저 실행 → 같은 요청 묶기(gasGuard)는 예전과 같은 기준.
+ *   비상 끄기: 주소 끝에 ?at=off 또는 localStorage 'sk_at_off'='1' → 예전과 100% 동일. */
+(function(){
+  try{
+    if (window.__skAddAt) return;
+    var BASE = 'https://script.google.com/macros/s/AKfycbykK9DWjem9ORHxfR_mpdZl5DVh-en0D6JpCdIuel305QmfqxoNU_NqSnjkhFk401hI/exec';
+    var OFF = false;
+    try{ OFF = /[?&]at=off\b/.test(location.search) || localStorage.getItem('sk_at_off') === '1'; }catch(e){}
+    function tok(){ try{ var t = String(localStorage.getItem('sk_auth_token') || ''); return /^[A-Za-z0-9-]{8,80}$/.test(t) ? t : ''; }catch(e){ return ''; } }
+    function add(u){
+      try{
+        if (OFF || typeof u !== 'string' || u.indexOf(BASE) !== 0) return u;
+        var c = u.charAt(BASE.length);
+        if (c !== '' && c !== '?' && c !== '#') return u;   // 정확히 우리 주소만
+        if (/[?&]_at=/.test(u)) return u;                   // 이미 붙어 있음
+        var t = tok(); if (!t) return u;
+        var h = '', j = u.indexOf('#'); if (j >= 0){ h = u.slice(j); u = u.slice(0, j); }
+        var q = u.indexOf('?');
+        return u + (q < 0 ? '?' : (q === u.length - 1 || u.charAt(u.length - 1) === '&' ? '' : '&')) + '_at=' + encodeURIComponent(t) + h;
+      }catch(e){ return u; }
+    }
+    window.__skAddAt = add;
+    var nf = window.fetch;
+    if (!OFF && typeof nf === 'function'){
+      window.fetch = function(input){
+        var a = Array.prototype.slice.call(arguments);
+        try{
+          if (typeof input === 'string') a[0] = add(input);
+          else if (typeof URL !== 'undefined' && input instanceof URL){ var s = add(input.href); if (s !== input.href) a[0] = s; }
+        }catch(e){}
+        return nf.apply(window, a);
+      };
+    }
+  }catch(e){ /* 실패하면 예전 방식 그대로 */ }
+})();
+</script>
+<script>
 /* ★ 2026-11-10 - 서버 조회 쌓임 방지(gasGuard). 화면 모양·기능 변화 없음.
  *   문제(11-09 17:13~, 11-10 07:14): 구글 시트가 몇 분 멈추면 화면이 20~25초 뒤 기다림을 끊는데,
  *   Apps Script 쪽 실행은 끝까지 돌고 있는 상태에서 다음 조회(폴링)·JSONP 대체 요청을 또 보내
@@ -1714,7 +1754,7 @@ function jsonpGetRaw_(url, timeoutMs){
     script.id = cbName;
     script.onerror = () => { cleanup(); rej(new Error('jsonp error')); };
     const sep = url.indexOf('?') >= 0 ? '&' : '?';
-    script.src = url + sep + 'callback=' + cbName;
+    script.src = (window.__skAddAt ? window.__skAddAt(url + sep + 'callback=' + cbName) : (url + sep + 'callback=' + cbName)); // ★ 읽기 보안 1단계 — 로그인 토큰(_at)
     document.head.appendChild(script);
   });
 }
