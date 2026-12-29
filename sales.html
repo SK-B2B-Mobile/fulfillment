@@ -4546,6 +4546,16 @@ function printMergedPalletLabel(order){
     : [{ invoice: order.dimsLinkedTo || order.invoice, isPrimary: true }];
   let invoices = members.map(m => m.invoice).filter(Boolean);
   if (!invoices.length) invoices = [order.invoice];
+  // ★ 2026-12-28 신규(현장 요청) — 여러 오더를 한 팔렛에 합친 라벨(2건 이상)에서, 고객사 이름 끝 괄호 안 지점명
+  //   (예: MEGA MART (SUNNYVALE) → SUNNYVALE)을 인보이스 옆에 넣음. 점(·) 두 개 자리를 지점명이 대신함.
+  //   1건 라벨, 괄호가 없는 고객사만 있는 묶음은 예전과 똑같음.
+  const _locOf_ = {};
+  if (invoices.length > 1) members.forEach(m => {
+    const mm = String((m && m.customer) || '').match(/\(([^()]+)\)\s*$/);
+    if (m && m.invoice && mm && mm[1].trim()) _locOf_[m.invoice] = mm[1].trim().toUpperCase();
+  });
+  const _hasLoc_ = Object.keys(_locOf_).length > 0;
+  const _escL_ = t => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
   const printedAt = new Date().toLocaleString('en-US');
   const n = invoices.length;
@@ -4575,7 +4585,10 @@ function printMergedPalletLabel(order){
     };
   }
 
-  const footerLinesHtml = invoices.map(inv => `
+  const footerLinesHtml = _hasLoc_ ? invoices.map(inv => `
+    <div class="lbl-foot-line loc">
+      <span>${shipVia}</span><span>${inv}</span><span class="lbl-loc">${_locOf_[inv] ? _escL_(_locOf_[inv]) : '·'}</span><span>${printedAt}</span>
+    </div>`).join('') : invoices.map(inv => `
     <div class="lbl-foot-line">
       <span>${shipVia}</span><span>·</span><span>${inv}</span><span>·</span><span>${printedAt}</span>
     </div>`).join('');
@@ -4595,7 +4608,7 @@ function printMergedPalletLabel(order){
           <div class="label-brand lbl-brand">StyleKorean</div>
           <div class="label-pallet lbl-pallet">${palletLine}</div>
           <div class="label-customer lbl-customer">${customer || '-'}</div>
-          <div class="label-footer">${footerLinesHtml}</div>
+          <div class="label-footer${_hasLoc_ ? ' lbl-foot-grid' : ''}">${footerLinesHtml}</div>
         </div>`;
   }).join('');
 
@@ -4611,7 +4624,11 @@ function printMergedPalletLabel(order){
   const mergedCss = `
     .label-page.merged{ justify-content:space-evenly; padding:0.1in 0; }
     .label-page.merged .label-footer{ display:flex; flex-direction:column; align-items:stretch; gap:${scale.footerGap}px; width:5.4in; flex-shrink:0; }
-    .label-page.merged .lbl-foot-line{ font-size:${scale.footer}pt; font-weight:700; color:#111; display:flex; justify-content:space-between; align-items:baseline; white-space:nowrap; }`;
+    .label-page.merged .lbl-foot-line{ font-size:${scale.footer}pt; font-weight:700; color:#111; display:flex; justify-content:space-between; align-items:baseline; white-space:nowrap; }
+    .label-page.merged .label-footer.lbl-foot-grid{ display:grid; grid-template-columns:auto auto auto auto; column-gap:1em; row-gap:${scale.footerGap}px; width:max-content; font-size:${scale.footer}pt; font-weight:700; color:#111; white-space:nowrap; }
+    .label-page.merged .lbl-foot-grid .lbl-foot-line.loc{ display:contents; font-size:inherit; }
+    .label-page.merged .lbl-foot-grid .lbl-foot-line.loc span{ text-align:left; }
+    .label-page.merged .lbl-foot-grid .lbl-loc{ font-weight:900; text-align:center !important; }`;
 
   const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${labelKind} Labels · ${totalCount} sheets${n>1?' · '+n+' invoices merged':''}</title>
   <style>
@@ -4644,7 +4661,8 @@ function printMergedPalletLabel(order){
         document.querySelectorAll('.lbl-brand').forEach(el => fitOneLine(el, 5.6));
         document.querySelectorAll('.lbl-pallet').forEach(el => fitOneLine(el, 5.6));
         document.querySelectorAll('.lbl-customer').forEach(el => fitOneLine(el, 5.6));
-        document.querySelectorAll('.lbl-foot-line').forEach(el => fitOneLine(el, 5.6));
+        document.querySelectorAll('.lbl-foot-line:not(.loc)').forEach(el => fitOneLine(el, 5.6));
+        document.querySelectorAll('.lbl-foot-grid').forEach(el => fitOneLine(el, 5.6)); // ★ 지점명 표: 표 전체를 한 번에 줄임(줄마다 같은 크기)
       };
     <\/script>
   </body></html>`;
